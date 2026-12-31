@@ -10,11 +10,28 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "macOSPrivateApi": true,
     "windows": [
       {
+        "label": "main",
         "title": "discord-overlay",
-        "width": 800,
-        "height": 600
+        "width": 420,
+        "height": 220,
+        "center": false,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "visibleOnAllWorkspaces": true,
+        "skipTaskbar": true,
+        "focus": false,
+        "focusable": false,
+        "acceptFirstMouse": false,
+        "noRedirectionBitmap": true,
+        "visible": false
       }
     ],
     "security": {

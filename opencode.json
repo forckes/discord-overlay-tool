@@ -1,0 +1,10 @@
+{
+	"$schema": "https://opencode.ai/config.json",
+	"model": "opencode/deepseek-v4.1-flash-1214",
+	"small_model": "opencode/flint-1.1",
+	"default_agent": "architect",
+	"permission": {
+		"bash": "ask",
+		"edit": "allow"
+	}
+}

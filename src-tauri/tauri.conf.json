@@ -32,6 +32,21 @@
         "acceptFirstMouse": false,
         "noRedirectionBitmap": true,
         "visible": false
+      },
+      {
+        "label": "settings",
+        "title": "Discord Overlay Settings",
+        "url": "index.html?window=settings",
+        "width": 560,
+        "height": 640,
+        "minWidth": 460,
+        "minHeight": 420,
+        "center": true,
+        "resizable": true,
+        "decorations": true,
+        "visible": false,
+        "focus": false,
+        "alwaysOnTop": false
       }
     ],
     "security": {

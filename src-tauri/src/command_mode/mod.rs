@@ -1,8 +1,10 @@
 pub mod accessibility;
 pub mod controller;
 pub mod hook;
+pub mod keymap;
 pub mod machine;
 pub mod runtime;
+pub mod screenshare;
 
 use std::sync::{Arc, PoisonError};
 
@@ -11,8 +13,10 @@ use crate::state::AppState;
 
 pub use accessibility::accessibility_status;
 pub use controller::spawn_controller;
-pub use hook::{spawn_hook, HookManager, HookSignal};
+pub use hook::{spawn_hook, HookManager, HookShared, HookSignal};
+pub use keymap::Keymap;
 pub use runtime::CommandModeRuntime;
+pub use screenshare::trigger_screen_share;
 
 /// Starts the global grab hook if it is not already running.
 ///
@@ -46,7 +50,11 @@ pub fn ensure_hook_started(state: &Arc<AppState>) -> HookStatus {
         return HookStatus::PermissionDenied;
     }
 
-    let _handle = spawn_hook(state.runtime.clone(), state.hook_tx.clone());
+    let _handle = spawn_hook(
+        state.runtime.clone(),
+        state.hook_tx.clone(),
+        state.hook_shared.clone(),
+    );
 
     {
         let mut hook = state

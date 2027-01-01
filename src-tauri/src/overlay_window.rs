@@ -1,9 +1,10 @@
-use tauri::{AppHandle, Manager, Monitor, PhysicalPosition};
+use tauri::{AppHandle, LogicalSize, Manager, Monitor, PhysicalPosition};
 
-use crate::config::{load_config, save_config, AppConfig, OverlayPosition};
+use crate::config::OverlayPosition;
 
 pub const HUD_WIDTH_PX: f64 = 248.0;
-pub const HUD_HEIGHT_PX: f64 = 196.0;
+pub const HUD_COMPACT_HEIGHT_PX: f64 = 196.0;
+pub const HUD_EXPANDED_HEIGHT_PX: f64 = 420.0;
 pub const MOVE_STEP_PX: i32 = 32;
 pub const OVERLAY_MARGIN_PX: f64 = 16.0;
 pub const EDGE_MARGIN_PX: f64 = 8.0;
@@ -46,7 +47,7 @@ fn monitor_containing_point(monitors: &[Monitor], x: i32, y: i32) -> Option<Moni
 }
 
 /// Applies the non-activating, click-through overlay window behavior and
-/// restores (or anchors) the persisted window position.
+/// restores (or anchors) the persisted window position in compact size.
 ///
 /// Monitor bounds are full monitor bounds, not the taskbar work area; this is
 /// the accepted Phase 2 clamping behavior.
@@ -57,24 +58,17 @@ pub fn configure_overlay_window(app: &AppHandle) -> tauri::Result<()> {
 
     window.set_ignore_cursor_events(true)?;
     window.set_always_on_top(true)?;
+    window.set_size(LogicalSize::new(HUD_WIDTH_PX, HUD_COMPACT_HEIGHT_PX))?;
 
-    let window_size = window.outer_size()?;
     let scale = window.scale_factor()?;
-    let window_width = if window_size.width == 0 {
-        (HUD_WIDTH_PX * scale).round() as i32
-    } else {
-        window_size.width as i32
-    };
-    let window_height = if window_size.height == 0 {
-        (HUD_HEIGHT_PX * scale).round() as i32
-    } else {
-        window_size.height as i32
-    };
-    let config = load_config(app);
+    let window_width = (HUD_WIDTH_PX * scale).round() as i32;
+    let window_height = (HUD_COMPACT_HEIGHT_PX * scale).round() as i32;
+    let config = crate::config::load_config(app);
 
     if let Some(saved) = config.overlay_position {
         let monitors = window.available_monitors()?;
         let monitor = monitor_containing_point(&monitors, saved.x, saved.y)
+            .or(window.current_monitor()?)
             .or(window.primary_monitor()?);
 
         if let Some(monitor) = monitor {
@@ -106,6 +100,60 @@ pub fn configure_overlay_window(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Resizes the overlay between the compact and expanded drawer heights.
+///
+/// `anchor` is the persisted physical top-left compact anchor. Expanding clamps
+/// the anchor inside the expanded box without persisting it; collapsing clamps
+/// the persisted anchor inside the compact box. Never calls `set_focus`.
+pub fn set_overlay_expanded(
+    app: &AppHandle,
+    expanded: bool,
+    anchor: Option<OverlayPosition>,
+) -> tauri::Result<()> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or(tauri::Error::WindowNotFound)?;
+
+    let scale = window.scale_factor()?;
+    let width_px = (HUD_WIDTH_PX * scale).round() as i32;
+    let height_logical = if expanded {
+        HUD_EXPANDED_HEIGHT_PX
+    } else {
+        HUD_COMPACT_HEIGHT_PX
+    };
+    let height_px = (height_logical * scale).round() as i32;
+    let anchor_position = match anchor {
+        Some(position) => PhysicalPosition::new(position.x, position.y),
+        None => window.outer_position()?,
+    };
+
+    let monitors = window.available_monitors()?;
+    let monitor = monitor_containing_point(&monitors, anchor_position.x, anchor_position.y)
+        .or(window.current_monitor()?)
+        .or(window.primary_monitor()?);
+    let target = match monitor {
+        Some(monitor) => {
+            let (x, y) = clamp_to_monitor(
+                anchor_position.x,
+                anchor_position.y,
+                &monitor,
+                width_px,
+                height_px,
+                scale,
+            );
+            PhysicalPosition::new(x, y)
+        }
+        None => anchor_position,
+    };
+
+    window.set_size(LogicalSize::new(HUD_WIDTH_PX, height_logical))?;
+    window.set_position(target)?;
+    window.set_always_on_top(true)?;
+    window.set_ignore_cursor_events(true)?;
+
+    Ok(())
+}
+
 pub fn set_overlay_visible(app: &AppHandle, visible: bool) -> tauri::Result<()> {
     let window = app
         .get_webview_window("main")
@@ -122,7 +170,13 @@ pub fn set_overlay_visible(app: &AppHandle, visible: bool) -> tauri::Result<()> 
     Ok(())
 }
 
-pub fn move_overlay(app: &AppHandle, dx_logical: i32, dy_logical: i32) -> tauri::Result<()> {
+/// Moves the overlay by logical pixels, clamped to the current monitor and
+/// window size. Returns the new physical top-left position for persistence.
+pub fn move_overlay(
+    app: &AppHandle,
+    dx_logical: i32,
+    dy_logical: i32,
+) -> tauri::Result<OverlayPosition> {
     let window = app
         .get_webview_window("main")
         .ok_or(tauri::Error::WindowNotFound)?;
@@ -155,16 +209,11 @@ pub fn move_overlay(app: &AppHandle, dx_logical: i32, dy_logical: i32) -> tauri:
     }
 
     window.set_position(PhysicalPosition::new(target_x, target_y))?;
+    window.set_always_on_top(true)?;
+    window.set_ignore_cursor_events(true)?;
 
-    let config = AppConfig {
-        overlay_position: Some(OverlayPosition {
-            x: target_x,
-            y: target_y,
-        }),
-    };
-    if let Err(error) = save_config(app, &config) {
-        eprintln!("[overlay] failed to persist position: {error}");
-    }
-
-    Ok(())
+    Ok(OverlayPosition {
+        x: target_x,
+        y: target_y,
+    })
 }

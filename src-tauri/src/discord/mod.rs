@@ -31,6 +31,28 @@ impl DiscordHandle {
         let _ = self.tx.send(DiscordRequest::ToggleDeafen);
     }
 
+    pub fn join_channel(&self, channel_id: String) {
+        let _ = self
+            .tx
+            .send(DiscordRequest::JoinChannel { channel_id });
+    }
+
+    pub fn leave_voice_channel(&self) {
+        let _ = self.tx.send(DiscordRequest::LeaveVoiceChannel);
+    }
+
+    pub fn refresh_channels(&self, channel_ids: Vec<String>) {
+        let _ = self
+            .tx
+            .send(DiscordRequest::RefreshChannels { channel_ids });
+    }
+
+    pub fn sync_guild_channels(&self, guild_id: String) {
+        let _ = self
+            .tx
+            .send(DiscordRequest::SyncGuildChannels { guild_id });
+    }
+
     pub fn shutdown(&self) {
         let _ = self.tx.send(DiscordRequest::Shutdown);
     }

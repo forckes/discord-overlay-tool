@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -7,6 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use tauri::AppHandle;
 
+use crate::channels::DiscordChannelInfo;
+use crate::config::SavedVoiceChannel;
 use crate::contract::{DiscordChannel, DiscordConnectionState};
 use crate::state::AppState;
 
@@ -14,10 +17,11 @@ use super::auth::{self, TokenExchangeError};
 use super::env::{load_credentials, DiscordCredentials};
 use super::ipc::{self, IpcStream};
 use super::protocol::{
-    HandshakePayload, RpcFrame, RpcRequest, CMD_AUTHENTICATE, CMD_AUTHORIZE,
-    CMD_GET_SELECTED_VOICE_CHANNEL, CMD_GET_VOICE_SETTINGS, CMD_SET_VOICE_SETTINGS, CMD_SUBSCRIBE,
-    EVT_READY, EVT_VOICE_CHANNEL_SELECT, EVT_VOICE_SETTINGS_UPDATE, OP_CLOSE, OP_FRAME,
-    OP_HANDSHAKE, OP_PING, OP_PONG, RPC_SCOPES,
+    HandshakePayload, RpcFrame, RpcRequest, CMD_AUTHENTICATE, CMD_AUTHORIZE, CMD_GET_CHANNEL,
+    CMD_GET_CHANNELS, CMD_GET_GUILD, CMD_GET_SELECTED_VOICE_CHANNEL, CMD_GET_VOICE_SETTINGS,
+    CMD_SELECT_VOICE_CHANNEL, CMD_SET_VOICE_SETTINGS, CMD_SUBSCRIBE, EVT_READY,
+    EVT_VOICE_CHANNEL_SELECT, EVT_VOICE_SETTINGS_UPDATE, OP_CLOSE, OP_FRAME, OP_HANDSHAKE,
+    OP_PING, OP_PONG, RPC_SCOPES,
 };
 
 pub const RECONNECT_BASE_MS: u64 = 500;
@@ -29,7 +33,31 @@ const SLEEP_SLICE_MS: u64 = 100;
 pub enum DiscordRequest {
     ToggleMute,
     ToggleDeafen,
+    JoinChannel { channel_id: String },
+    LeaveVoiceChannel,
+    RefreshChannels { channel_ids: Vec<String> },
+    SyncGuildChannels { guild_id: String },
     Shutdown,
+}
+
+#[derive(Debug, Clone)]
+enum PendingFetch {
+    ChannelForSelection {
+        channel_id: String,
+    },
+    GuildForSelection {
+        channel_id: String,
+        name: String,
+        guild_id: String,
+        member_count: Option<u32>,
+    },
+    GuildChannels {
+        guild_id: String,
+        guild_name: Option<String>,
+    },
+    ChannelMeta {
+        channel_id: String,
+    },
 }
 
 #[derive(Clone)]
@@ -43,6 +71,7 @@ struct VoiceMirror {
 struct SharedState {
     writer: Mutex<Option<IpcStream>>,
     voice: Mutex<VoiceMirror>,
+    pending: Mutex<HashMap<String, PendingFetch>>,
     nonces: AtomicU64,
 }
 
@@ -58,6 +87,7 @@ impl SharedState {
                 deafened: false,
                 channel: None,
             }),
+            pending: Mutex::new(HashMap::new()),
             nonces: AtomicU64::new(1),
         })
     }
@@ -103,6 +133,73 @@ fn build_request_with_event<'a>(
 ) -> Result<Value, String> {
     let request = RpcRequest { cmd, evt, args, nonce };
     serde_json::to_value(request).map_err(|error| format!("failed to serialize request: {error}"))
+}
+
+fn voice_state_count(data: &Value) -> Option<u32> {
+    data.get("voice_states")
+        .and_then(Value::as_array)
+        .map(|states| states.len() as u32)
+}
+
+/// Writes a request without tracking a response. Used for fire-and-forget
+/// commands such as `SET_VOICE_SETTINGS` and `SELECT_VOICE_CHANNEL`.
+fn send_request(shared: &SharedState, cmd: &str, args: Value) -> Result<(), String> {
+    let nonce = next_nonce(shared);
+    let payload = build_request(cmd, args, nonce)?;
+    let mut slot = lock(&shared.writer);
+    match slot.as_mut() {
+        Some(writer) => {
+            ipc::write_frame(writer, OP_FRAME, &payload).map_err(|error| error.to_string())
+        }
+        None => Err("Discord connection lost".to_string()),
+    }
+}
+
+/// Registers a pending fetch before writing the request so the reader loop can
+/// resolve the response. Never holds the pending lock while locking the writer.
+fn send_request_with_pending(
+    shared: &SharedState,
+    cmd: &str,
+    args: Value,
+    pending: PendingFetch,
+) -> Result<(), String> {
+    let nonce = next_nonce(shared);
+    let payload = build_request(cmd, args, nonce.clone())?;
+    lock(&shared.pending).insert(nonce.clone(), pending);
+
+    let write_result = {
+        let mut slot = lock(&shared.writer);
+        match slot.as_mut() {
+            Some(writer) => {
+                ipc::write_frame(writer, OP_FRAME, &payload).map_err(|error| error.to_string())
+            }
+            None => Err("Discord connection lost".to_string()),
+        }
+    };
+
+    if write_result.is_err() {
+        lock(&shared.pending).remove(&nonce);
+    }
+    write_result
+}
+
+fn is_connected(shared: &SharedState) -> bool {
+    lock(&shared.writer).is_some()
+}
+
+fn fallback_channel_for(state: &Arc<AppState>, channel_id: &str) -> DiscordChannel {
+    match state.saved_channel(channel_id) {
+        Some(saved) => DiscordChannel {
+            id: saved.id,
+            name: saved.name,
+            guild_id: saved.guild_id,
+        },
+        None => DiscordChannel {
+            id: channel_id.to_string(),
+            name: channel_id.to_string(),
+            guild_id: None,
+        },
+    }
 }
 
 #[derive(Debug)]
@@ -158,6 +255,34 @@ fn frame_error_text(frame: &RpcFrame) -> String {
         (None, Some(message)) => message,
         (None, None) => "unknown error".to_string(),
     }
+}
+
+/// Parses a `GET_CHANNELS` response: keeps voice channels (`type == 2`), sorts
+/// by `position` ascending (stable, so ties keep Discord's returned order).
+fn parse_guild_channels(data: &Value) -> Option<Vec<DiscordChannelInfo>> {
+    let array = data.as_array()?;
+    let mut channels: Vec<DiscordChannelInfo> = array
+        .iter()
+        .filter_map(|item| {
+            let channel_type = item.get("type").and_then(Value::as_i64)?;
+            if channel_type != 2 {
+                return None;
+            }
+            let id = item.get("id")?.as_str()?.to_string();
+            if id.is_empty() {
+                return None;
+            }
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let position = item.get("position").and_then(Value::as_i64).unwrap_or(0);
+            Some(DiscordChannelInfo { id, name, position })
+        })
+        .collect();
+    channels.sort_by_key(|channel| channel.position);
+    Some(channels)
 }
 
 fn parse_channel(data: &Value) -> Option<DiscordChannel> {
@@ -302,6 +427,8 @@ struct VoiceSeed {
     muted: bool,
     deafened: bool,
     channel: Option<DiscordChannel>,
+    member_count: Option<u32>,
+    guild_name: Option<String>,
 }
 
 fn now_ms() -> u64 {
@@ -517,22 +644,222 @@ fn establish_session(
 
     let selected = rpc_call_sync(stream, shared, CMD_GET_SELECTED_VOICE_CHANNEL, json!({}))
         .map_err(|error| map_request_error(error, creds))?;
-    let channel = if frame_is_error(&selected) {
+    let mut channel = if frame_is_error(&selected) {
         None
     } else {
         parse_channel(&selected.data)
     };
+    let mut member_count = None;
+    let mut guild_name = None;
+
+    if let Some(current) = channel.clone() {
+        let channel_frame = rpc_call_sync(
+            stream,
+            shared,
+            CMD_GET_CHANNEL,
+            json!({ "channel_id": current.id }),
+        )
+        .map_err(|error| map_request_error(error, creds))?;
+        let mut resolved = current;
+        if frame_is_error(&channel_frame) {
+            eprintln!(
+                "[discord] error: GET_CHANNEL failed during seed: {} (frame: {channel_frame:?})",
+                frame_error_text(&channel_frame)
+            );
+        } else {
+            if let Some(parsed) = parse_channel(&channel_frame.data) {
+                resolved = parsed;
+            }
+            member_count = voice_state_count(&channel_frame.data);
+        }
+
+        if let Some(guild_id) = resolved.guild_id.clone().filter(|id| !id.is_empty()) {
+            let guild_frame = rpc_call_sync(
+                stream,
+                shared,
+                CMD_GET_GUILD,
+                json!({ "guild_id": guild_id }),
+            )
+            .map_err(|error| map_request_error(error, creds))?;
+            if frame_is_error(&guild_frame) {
+                eprintln!(
+                    "[discord] error: GET_GUILD failed during seed: {} (frame: {guild_frame:?})",
+                    frame_error_text(&guild_frame)
+                );
+            } else {
+                guild_name = guild_frame
+                    .data
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string);
+            }
+        }
+
+        channel = Some(resolved);
+    }
 
     Ok(VoiceSeed {
         muted,
         deafened,
         channel,
+        member_count,
+        guild_name,
     })
 }
 
-fn reader_loop(state: &Arc<AppState>, shared: &SharedState, stream: &mut IpcStream) -> String {
-    let mut pending_channel_nonce: Option<String> = None;
+fn handle_pending_response(
+    state: &Arc<AppState>,
+    shared: &SharedState,
+    pending: PendingFetch,
+    frame: &RpcFrame,
+) -> Result<(), String> {
+    match pending {
+        PendingFetch::ChannelForSelection { channel_id } => {
+            if frame_is_error(frame) {
+                eprintln!(
+                    "[discord] error: GET_CHANNEL failed for {channel_id}: {}",
+                    frame_error_text(frame)
+                );
+                let channel = fallback_channel_for(state, &channel_id);
+                publish_voice(state, shared, |voice| voice.channel = Some(channel));
+                return Ok(());
+            }
+            let Some(channel) = parse_channel(&frame.data) else {
+                eprintln!(
+                    "[discord] error: GET_CHANNEL returned an invalid channel for {channel_id}"
+                );
+                let channel = fallback_channel_for(state, &channel_id);
+                publish_voice(state, shared, |voice| voice.channel = Some(channel));
+                return Ok(());
+            };
+            let member_count = voice_state_count(&frame.data);
 
+            if let Some(guild_id) = channel.guild_id.clone().filter(|id| !id.is_empty()) {
+                let pending_guild = PendingFetch::GuildForSelection {
+                    channel_id: channel.id.clone(),
+                    name: channel.name.clone(),
+                    guild_id: guild_id.clone(),
+                    member_count,
+                };
+                if let Err(error) = send_request_with_pending(
+                    shared,
+                    CMD_GET_GUILD,
+                    json!({ "guild_id": guild_id }),
+                    pending_guild,
+                ) {
+                    let saved = SavedVoiceChannel {
+                        id: channel.id.clone(),
+                        name: channel.name.clone(),
+                        guild_id: Some(guild_id),
+                        guild_name: None,
+                    };
+                    publish_voice(state, shared, |voice| voice.channel = Some(channel));
+                    state.record_joined_channel(saved, member_count);
+                    return Err(format!("Discord connection lost: {error}"));
+                }
+            } else {
+                let saved = SavedVoiceChannel {
+                    id: channel.id.clone(),
+                    name: channel.name.clone(),
+                    guild_id: None,
+                    guild_name: None,
+                };
+                publish_voice(state, shared, |voice| voice.channel = Some(channel));
+                state.record_joined_channel(saved, member_count);
+            }
+            Ok(())
+        }
+        PendingFetch::GuildForSelection {
+            channel_id,
+            name,
+            guild_id,
+            member_count,
+        } => {
+            let guild_name = if frame_is_error(frame) {
+                eprintln!(
+                    "[discord] error: GET_GUILD failed for {guild_id}: {}",
+                    frame_error_text(frame)
+                );
+                None
+            } else {
+                frame
+                    .data
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+            };
+
+            let channel = DiscordChannel {
+                id: channel_id.clone(),
+                name: name.clone(),
+                guild_id: Some(guild_id.clone()),
+            };
+            publish_voice(state, shared, |voice| voice.channel = Some(channel));
+            state.record_joined_channel(
+                SavedVoiceChannel {
+                    id: channel_id,
+                    name,
+                    guild_id: Some(guild_id.clone()),
+                    guild_name: guild_name.clone(),
+                },
+                member_count,
+            );
+            // Sync the guild's live voice-channel list into config.guilds.
+            if let Err(error) = send_request_with_pending(
+                shared,
+                CMD_GET_CHANNELS,
+                json!({ "guild_id": guild_id }),
+                PendingFetch::GuildChannels {
+                    guild_id: guild_id.clone(),
+                    guild_name,
+                },
+            ) {
+                eprintln!(
+                    "[discord] error: GET_CHANNELS failed to send for {guild_id}: {error}"
+                );
+            }
+            Ok(())
+        }
+        PendingFetch::GuildChannels {
+            guild_id,
+            guild_name,
+        } => {
+            if frame_is_error(frame) {
+                eprintln!(
+                    "[discord] error: GET_CHANNELS failed for {guild_id}: {}",
+                    frame_error_text(frame)
+                );
+                return Ok(());
+            }
+            let Some(live) = parse_guild_channels(&frame.data) else {
+                eprintln!(
+                    "[discord] error: GET_CHANNELS returned a non-array for {guild_id}"
+                );
+                return Ok(());
+            };
+            state.apply_guild_channels(&guild_id, guild_name.as_deref(), &live);
+            state.refresh_visible_member_counts();
+            Ok(())
+        }
+        PendingFetch::ChannelMeta { channel_id } => {
+            if frame_is_error(frame) {
+                eprintln!(
+                    "[discord] error: GET_CHANNEL refresh failed for {channel_id}: {}",
+                    frame_error_text(frame)
+                );
+                return Ok(());
+            }
+            if let Some(member_count) = voice_state_count(&frame.data) {
+                state.set_channel_member_count(&channel_id, member_count);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn reader_loop(state: &Arc<AppState>, shared: &SharedState, stream: &mut IpcStream) -> String {
     loop {
         match ipc::read_frame(stream) {
             Ok((OP_FRAME, value)) => {
@@ -543,7 +870,6 @@ fn reader_loop(state: &Arc<AppState>, shared: &SharedState, stream: &mut IpcStre
                         continue;
                     }
                 };
-                let _frame_cmd = frame.cmd.as_deref();
 
                 if let Some(event) = frame.evt.as_deref() {
                     match event {
@@ -567,49 +893,39 @@ fn reader_loop(state: &Arc<AppState>, shared: &SharedState, stream: &mut IpcStre
                                 .get("channel_id")
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
+
+                            // A new selection supersedes any in-flight selection
+                            // fetches while leaving member-count refreshes intact.
+                            {
+                                let mut pending = lock(&shared.pending);
+                                pending.retain(|_, entry| {
+                                    matches!(entry, PendingFetch::ChannelMeta { .. })
+                                });
+                            }
+
                             if channel_id.is_empty() {
-                                pending_channel_nonce = None;
                                 publish_voice(state, shared, |voice| voice.channel = None);
-                            } else {
-                                let nonce = next_nonce(shared);
-                                let payload = match build_request(
-                                    CMD_GET_SELECTED_VOICE_CHANNEL,
-                                    json!({}),
-                                    nonce.clone(),
-                                ) {
-                                    Ok(payload) => payload,
-                                    Err(error) => {
-                                        return format!("Discord connection lost: {error}");
-                                    }
-                                };
-                                let write_result = {
-                                    let mut slot = lock(&shared.writer);
-                                    match slot.as_mut() {
-                                        Some(writer) => {
-                                            ipc::write_frame(writer, OP_FRAME, &payload)
-                                        }
-                                        None => return "Discord connection lost".to_string(),
-                                    }
-                                };
-                                if let Err(error) = write_result {
-                                    return format!("Discord connection lost: {error}");
-                                }
-                                pending_channel_nonce = Some(nonce);
+                            } else if let Err(error) = send_request_with_pending(
+                                shared,
+                                CMD_GET_CHANNEL,
+                                json!({ "channel_id": channel_id }),
+                                PendingFetch::ChannelForSelection {
+                                    channel_id: channel_id.to_string(),
+                                },
+                            ) {
+                                return format!("Discord connection lost: {error}");
                             }
                         }
                         _ => {}
                     }
                 }
 
-                if let Some(pending) = pending_channel_nonce.as_deref() {
-                    if frame.nonce.as_deref() == Some(pending) {
-                        let channel = if frame_is_error(&frame) {
-                            None
-                        } else {
-                            parse_channel(&frame.data)
-                        };
-                        pending_channel_nonce = None;
-                        publish_voice(state, shared, |voice| voice.channel = channel);
+                if let Some(nonce) = frame.nonce.as_deref() {
+                    let pending = lock(&shared.pending).remove(nonce);
+                    if let Some(pending) = pending {
+                        if let Err(error) = handle_pending_response(state, shared, pending, &frame) {
+                            return error;
+                        }
                     }
                 }
             }
@@ -695,6 +1011,57 @@ fn dispatch_toggle(state: &Arc<AppState>, shared: &SharedState, is_mute: bool) {
     );
 }
 
+fn dispatch_join_channel(shared: &SharedState, channel_id: Option<String>) {
+    if !is_connected(shared) {
+        eprintln!("[discord] join dropped: not connected");
+        return;
+    }
+    if let Err(error) = send_request(
+        shared,
+        CMD_SELECT_VOICE_CHANNEL,
+        json!({ "channel_id": channel_id }),
+    ) {
+        eprintln!("[discord] error: SELECT_VOICE_CHANNEL failed: {error}");
+    }
+}
+
+fn dispatch_sync_guild_channels(shared: &SharedState, guild_id: String) {
+    if !is_connected(shared) {
+        return;
+    }
+    if let Err(error) = send_request_with_pending(
+        shared,
+        CMD_GET_CHANNELS,
+        json!({ "guild_id": guild_id }),
+        PendingFetch::GuildChannels {
+            guild_id: guild_id.clone(),
+            guild_name: None,
+        },
+    ) {
+        eprintln!("[discord] error: GET_CHANNELS failed to send for {guild_id}: {error}");
+    }
+}
+
+fn dispatch_refresh_channels(shared: &SharedState, channel_ids: Vec<String>) {
+    if !is_connected(shared) {
+        return;
+    }
+    for channel_id in channel_ids {
+        let pending = PendingFetch::ChannelMeta {
+            channel_id: channel_id.clone(),
+        };
+        if let Err(error) = send_request_with_pending(
+            shared,
+            CMD_GET_CHANNEL,
+            json!({ "channel_id": channel_id.clone() }),
+            pending,
+        ) {
+            eprintln!("[discord] error: GET_CHANNEL refresh failed to send for {channel_id}: {error}");
+            break;
+        }
+    }
+}
+
 fn spawn_dispatcher(
     state: Arc<AppState>,
     rx: Receiver<DiscordRequest>,
@@ -708,10 +1075,22 @@ fn spawn_dispatcher(
                 match request {
                     DiscordRequest::ToggleMute => dispatch_toggle(&state, &shared, true),
                     DiscordRequest::ToggleDeafen => dispatch_toggle(&state, &shared, false),
+                    DiscordRequest::JoinChannel { channel_id } => {
+                        dispatch_join_channel(&shared, Some(channel_id))
+                    }
+                    DiscordRequest::LeaveVoiceChannel => dispatch_join_channel(&shared, None),
+                    DiscordRequest::RefreshChannels { channel_ids } => {
+                        dispatch_refresh_channels(&shared, channel_ids)
+                    }
+                    DiscordRequest::SyncGuildChannels { guild_id } => {
+                        dispatch_sync_guild_channels(&shared, guild_id)
+                    }
                     DiscordRequest::Shutdown => {
                         stop.store(true, Ordering::SeqCst);
                         let mut slot = lock(&shared.writer);
                         *slot = None;
+                        drop(slot);
+                        lock(&shared.pending).clear();
                         break;
                     }
                 }
@@ -766,6 +1145,7 @@ fn run_worker(
             }
         };
         eprintln!("[discord] connected to pipe {index}");
+        lock(&shared.pending).clear();
 
         match establish_session(&app, &state, &shared, &creds, &mut stream) {
             Ok(seed) => {
@@ -803,8 +1183,32 @@ fn run_worker(
                     voice.connection = DiscordConnectionState::Connected;
                     voice.muted = seed.muted;
                     voice.deafened = seed.deafened;
-                    voice.channel = seed.channel;
+                    voice.channel = seed.channel.clone();
                 });
+                if let Some(channel) = seed.channel.clone() {
+                    let saved = SavedVoiceChannel {
+                        id: channel.id,
+                        name: channel.name,
+                        guild_id: channel.guild_id.clone(),
+                        guild_name: seed.guild_name.clone(),
+                    };
+                    state.record_joined_channel(saved, seed.member_count);
+                    if let Some(guild_id) = channel.guild_id.filter(|id| !id.is_empty()) {
+                        if let Err(error) = send_request_with_pending(
+                            &shared,
+                            CMD_GET_CHANNELS,
+                            json!({ "guild_id": guild_id }),
+                            PendingFetch::GuildChannels {
+                                guild_id: guild_id.clone(),
+                                guild_name: seed.guild_name.clone(),
+                            },
+                        ) {
+                            eprintln!(
+                                "[discord] error: GET_CHANNELS failed to send for {guild_id}: {error}"
+                            );
+                        }
+                    }
+                }
                 eprintln!("[discord] ready");
 
                 backoff = RECONNECT_BASE_MS;
@@ -817,6 +1221,7 @@ fn run_worker(
                     let mut slot = lock(&shared.writer);
                     *slot = None;
                 }
+                lock(&shared.pending).clear();
 
                 if stop.load(Ordering::SeqCst) {
                     return;

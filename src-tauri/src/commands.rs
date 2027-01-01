@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, State, WebviewWindow};
 
 use crate::command_mode::ensure_hook_started;
-use crate::contract::{HookStatus, OverlaySnapshot};
+use crate::contract::{HookStatus, OverlaySnapshot, SettingsPatch, SettingsState};
 use crate::state::AppState;
 
 #[tauri::command]
@@ -60,4 +60,74 @@ pub fn open_accessibility_settings(app: AppHandle) -> Result<(), String> {
         let _ = app;
         Ok(())
     }
+}
+
+// ---- Settings window + Phase 4 commands --------------------------------
+
+#[tauri::command]
+pub fn open_settings_window(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.open_settings()
+}
+
+#[tauri::command]
+pub fn close_settings_window(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    crate::settings_window::close(&app, state.inner())
+}
+
+#[tauri::command]
+pub fn get_settings_state(state: State<'_, Arc<AppState>>) -> SettingsState {
+    state.settings_state()
+}
+
+/// Alias for `get_settings_state` kept for callers using the shorter name.
+#[tauri::command]
+pub fn get_settings(state: State<'_, Arc<AppState>>) -> SettingsState {
+    state.settings_state()
+}
+
+#[tauri::command]
+pub fn save_settings(
+    state: State<'_, Arc<AppState>>,
+    patch: SettingsPatch,
+) -> Result<SettingsState, String> {
+    state.save_settings(patch)
+}
+
+#[tauri::command]
+pub fn hide_guild_channel(
+    state: State<'_, Arc<AppState>>,
+    guild_id: String,
+    channel_id: String,
+) -> Result<SettingsState, String> {
+    state.hide_guild_channel(&guild_id, &channel_id)
+}
+
+#[tauri::command]
+pub fn restore_guild_channels(
+    state: State<'_, Arc<AppState>>,
+    guild_id: String,
+    channel_id: Option<String>,
+) -> Result<SettingsState, String> {
+    state.restore_guild_channels_cmd(&guild_id, channel_id)
+}
+
+#[tauri::command]
+pub fn reorder_guild_channel(
+    state: State<'_, Arc<AppState>>,
+    guild_id: String,
+    channel_id: String,
+    to_index: u32,
+) -> Result<SettingsState, String> {
+    state.reorder_guild_channel_cmd(&guild_id, &channel_id, to_index)
+}
+
+#[tauri::command]
+pub fn refresh_guild_channels(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.publish_action(crate::contract::CommandAction::RefreshGuildChannels);
+    state.sync_guild_channels();
+    state.refresh_visible_member_counts();
+    Ok(())
 }

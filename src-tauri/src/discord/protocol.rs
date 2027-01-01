@@ -13,6 +13,10 @@ pub const CMD_SUBSCRIBE: &str = "SUBSCRIBE";
 pub const CMD_GET_VOICE_SETTINGS: &str = "GET_VOICE_SETTINGS";
 pub const CMD_GET_SELECTED_VOICE_CHANNEL: &str = "GET_SELECTED_VOICE_CHANNEL";
 pub const CMD_SET_VOICE_SETTINGS: &str = "SET_VOICE_SETTINGS";
+pub const CMD_GET_CHANNEL: &str = "GET_CHANNEL";
+pub const CMD_GET_CHANNELS: &str = "GET_CHANNELS";
+pub const CMD_GET_GUILD: &str = "GET_GUILD";
+pub const CMD_SELECT_VOICE_CHANNEL: &str = "SELECT_VOICE_CHANNEL";
 
 pub const EVT_READY: &str = "READY";
 pub const EVT_VOICE_SETTINGS_UPDATE: &str = "VOICE_SETTINGS_UPDATE";
@@ -38,6 +42,7 @@ pub struct RpcRequest<'a> {
 #[derive(Debug, Default, Deserialize)]
 pub struct RpcFrame {
     #[serde(default)]
+    #[allow(dead_code)]
     pub cmd: Option<String>,
     #[serde(default)]
     pub evt: Option<String>,

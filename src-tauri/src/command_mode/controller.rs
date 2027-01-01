@@ -60,21 +60,69 @@ fn controller_loop(state: Arc<AppState>, rx: Receiver<HookSignal>) {
     }
 }
 
+fn hide_hud(state: &Arc<AppState>) {
+    if let Err(error) = state.set_hud_visible(false) {
+        eprintln!("[command-mode] failed to hide HUD: {error}");
+    }
+}
+
 fn handle_signal(state: &Arc<AppState>, signal: HookSignal) {
     match signal {
         HookSignal::Entered { expires_at_ms } => {
+            if !state.snapshot().hud_visible {
+                if let Err(error) = state.set_hud_visible(true) {
+                    eprintln!("[command-mode] failed to show HUD: {error}");
+                }
+            }
             state.publish_command_mode(true, None, Some(expires_at_ms));
         }
         HookSignal::Activity { expires_at_ms } => {
             state.publish_activity(expires_at_ms);
         }
         HookSignal::Exited { reason } => {
+            if reason == CommandModeExitReason::Hide {
+                hide_hud(state);
+            }
             state.publish_command_mode(false, Some(reason), None);
         }
-        HookSignal::Action(action) => {
-            eprintln!("[command-mode] action: {action:?}");
-            state.publish_action(action);
+        HookSignal::ToggleHud => {
+            if state.runtime.is_active() {
+                if state.runtime.deactivate() {
+                    hide_hud(state);
+                    state.publish_command_mode(
+                        false,
+                        Some(CommandModeExitReason::Hide),
+                        None,
+                    );
+                }
+            } else {
+                let visible = state.snapshot().hud_visible;
+                if let Err(error) = state.set_hud_visible(!visible) {
+                    eprintln!("[command-mode] failed to toggle HUD: {error}");
+                }
+            }
         }
+        HookSignal::Action(action) => match action {
+            crate::contract::CommandAction::Mute => {
+                state.discord.toggle_mute();
+                state.publish_action(action);
+            }
+            crate::contract::CommandAction::Deafen => {
+                state.discord.toggle_deafen();
+                state.publish_action(action);
+            }
+            crate::contract::CommandAction::ToggleScreenShare => {
+                state.publish_action(action);
+            }
+            crate::contract::CommandAction::SelectChannel { .. } => {
+                state.publish_action(action);
+            }
+            crate::contract::CommandAction::MoveOverlay { dx, dy } => {
+                if let Err(error) = state.move_overlay(dx, dy) {
+                    eprintln!("[command-mode] failed to move overlay: {error}");
+                }
+            }
+        },
         HookSignal::HookFailed(message) => {
             {
                 let mut hook = state

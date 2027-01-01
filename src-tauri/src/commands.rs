@@ -18,6 +18,7 @@ pub fn overlay_ready(
     window
         .set_ignore_cursor_events(true)
         .map_err(|error| error.to_string())?;
+    let _ = state.set_hud_visible(true);
     Ok(state.snapshot())
 }
 

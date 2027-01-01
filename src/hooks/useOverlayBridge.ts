@@ -4,6 +4,8 @@ import {
   onCommandAction,
   onCommandModeActivity,
   onCommandModeChanged,
+  onDiscordVoiceChanged,
+  onHudVisibilityChanged,
   onOverlayStatusChanged,
   overlayReady,
   type AccessibilityStatus,
@@ -12,7 +14,9 @@ import {
   type CommandModeActivityPayload,
   type CommandModeChangedPayload,
   type CommandModeState,
+  type DiscordVoiceState,
   type HookStatus,
+  type HudVisibilityChangedPayload,
   type OverlayStatusPayload,
 } from "../lib/tauri-bridge";
 
@@ -25,6 +29,8 @@ interface OverlayView {
   commandMode: CommandModeState;
   hookStatus: HookStatus;
   accessibility: AccessibilityStatus;
+  discord: DiscordVoiceState;
+  hudVisible: boolean;
   lastAction: { action: CommandAction; id: number } | null;
 }
 
@@ -38,6 +44,14 @@ const INITIAL_VIEW: OverlayView = {
   },
   hookStatus: { state: "starting" },
   accessibility: "notRequired",
+  discord: {
+    revision: 0,
+    connection: { state: "disconnected", message: "" },
+    muted: false,
+    deafened: false,
+    channel: null,
+  },
+  hudVisible: false,
   lastAction: null,
 };
 
@@ -46,6 +60,8 @@ export interface OverlayBridgeResult {
   commandMode: CommandModeState;
   hookStatus: HookStatus;
   accessibility: AccessibilityStatus;
+  discord: DiscordVoiceState;
+  hudVisible: boolean;
   lastAction: CommandAction | null;
   remainingMs: number;
   progress: number;
@@ -66,7 +82,7 @@ export function useOverlayBridge(): OverlayBridgeResult {
     let unlisteners: UnlistenFn[] = [];
     let actionSeq = 0;
 
-    // Every payload carries a monotonic revision; drop anything stale.
+    // Every event payload carries a monotonic revision; drop anything stale.
     const acceptRevision = (revision: number): boolean => {
       const last = lastRevisionRef.current;
       if (last !== null && revision <= last) return false;
@@ -114,7 +130,17 @@ export function useOverlayBridge(): OverlayBridgeResult {
       }));
     };
 
-    const track = (registration: Promise<UnlistenFn>) => {
+    const handleDiscordVoiceChanged = (payload: DiscordVoiceState) => {
+      if (disposed || !acceptRevision(payload.revision)) return;
+      setView((prev) => ({ ...prev, discord: payload }));
+    };
+
+    const handleHudVisibilityChanged = (payload: HudVisibilityChangedPayload) => {
+      if (disposed || !acceptRevision(payload.revision)) return;
+      setView((prev) => ({ ...prev, hudVisible: payload.visible }));
+    };
+
+    const track = (registration: Promise<UnlistenFn>): Promise<void> =>
       registration
         .then((unlisten) => {
           if (disposed) unlisten();
@@ -123,7 +149,6 @@ export function useOverlayBridge(): OverlayBridgeResult {
         .catch(() => {
           // Event bridge unavailable (e.g. plain browser preview).
         });
-    };
 
     const setup = async () => {
       // Register all listeners before requesting the snapshot so no event is missed.
@@ -132,21 +157,30 @@ export function useOverlayBridge(): OverlayBridgeResult {
         track(onCommandModeActivity(handleCommandModeActivity)),
         track(onCommandAction(handleCommandAction)),
         track(onOverlayStatusChanged(handleOverlayStatus)),
+        track(onDiscordVoiceChanged(handleDiscordVoiceChanged)),
+        track(onHudVisibilityChanged(handleHudVisibilityChanged)),
       ]);
       if (disposed) return;
 
       try {
         const snapshot = await overlayReady();
         if (disposed) return;
+        // Events drop when revision <= last; the snapshot accepts equal revision
+        // (an event may be emitted while the snapshot is being built) and only
+        // advances the watermark when strictly newer.
         const last = lastRevisionRef.current;
-        if (last !== null && snapshot.revision <= last) return;
-        lastRevisionRef.current = snapshot.revision;
+        if (last !== null && snapshot.revision < last) return;
+        if (last === null || snapshot.revision > last) {
+          lastRevisionRef.current = snapshot.revision;
+        }
         setView((prev) => ({
           ...prev,
           ready: true,
           commandMode: snapshot.commandMode,
           hookStatus: snapshot.hookStatus,
           accessibility: snapshot.accessibility,
+          discord: snapshot.discord,
+          hudVisible: snapshot.hudVisible,
         }));
       } catch {
         // Backend not available (e.g. `npm run dev` in a browser): stay idle.
@@ -193,6 +227,8 @@ export function useOverlayBridge(): OverlayBridgeResult {
     commandMode: view.commandMode,
     hookStatus: view.hookStatus,
     accessibility: view.accessibility,
+    discord: view.discord,
+    hudVisible: view.hudVisible,
     lastAction: view.lastAction?.action ?? null,
     remainingMs,
     progress,

@@ -6,16 +6,29 @@ use tauri::{AppHandle, Emitter};
 use crate::command_mode::{accessibility_status, CommandModeRuntime, HookManager, HookSignal};
 use crate::contract::{
     AccessibilityStatus, CommandAction, CommandActionPayload, CommandModeActivity,
-    CommandModeChanged, CommandModeExitReason, CommandModeState, HookStatus, OverlaySnapshot,
+    CommandModeChanged, CommandModeExitReason, CommandModeState, DiscordChannel,
+    DiscordConnectionState, DiscordVoiceState, HookStatus, HudVisibilityChanged, OverlaySnapshot,
     OverlayStatus, EVENT_COMMAND_ACTION, EVENT_COMMAND_MODE_ACTIVITY, EVENT_COMMAND_MODE_CHANGED,
-    EVENT_OVERLAY_STATUS_CHANGED,
+    EVENT_DISCORD_VOICE_CHANGED, EVENT_HUD_VISIBILITY_CHANGED, EVENT_OVERLAY_STATUS_CHANGED,
 };
+use crate::discord::DiscordHandle;
+use crate::overlay_window;
+
+#[derive(Debug, Clone)]
+struct DiscordStateInternal {
+    connection: DiscordConnectionState,
+    muted: bool,
+    deafened: bool,
+    channel: Option<DiscordChannel>,
+}
 
 pub struct Publisher {
     revision: u64,
     command_mode: CommandModeState,
     hook_status: HookStatus,
     accessibility: AccessibilityStatus,
+    hud_visible: bool,
+    discord: DiscordStateInternal,
 }
 
 pub struct AppState {
@@ -24,6 +37,7 @@ pub struct AppState {
     pub runtime: Arc<CommandModeRuntime>,
     pub hook: Mutex<HookManager>,
     pub hook_tx: mpsc::Sender<HookSignal>,
+    pub discord: DiscordHandle,
 }
 
 impl AppState {
@@ -31,6 +45,7 @@ impl AppState {
         app: AppHandle,
         runtime: Arc<CommandModeRuntime>,
         hook_tx: mpsc::Sender<HookSignal>,
+        discord: DiscordHandle,
     ) -> Arc<Self> {
         let timeout_ms = runtime.timeout_ms();
         Arc::new(Self {
@@ -45,10 +60,20 @@ impl AppState {
                 },
                 hook_status: HookStatus::Starting,
                 accessibility: accessibility_status(),
+                hud_visible: false,
+                discord: DiscordStateInternal {
+                    connection: DiscordConnectionState::Disconnected {
+                        message: "Discord worker not started".to_string(),
+                    },
+                    muted: false,
+                    deafened: false,
+                    channel: None,
+                },
             }),
             runtime,
             hook: Mutex::new(HookManager::new()),
             hook_tx,
+            discord,
         })
     }
 
@@ -62,6 +87,14 @@ impl AppState {
             command_mode: publisher.command_mode.clone(),
             hook_status: publisher.hook_status.clone(),
             accessibility: publisher.accessibility,
+            discord: DiscordVoiceState {
+                revision: publisher.revision,
+                connection: publisher.discord.connection.clone(),
+                muted: publisher.discord.muted,
+                deafened: publisher.discord.deafened,
+                channel: publisher.discord.channel.clone(),
+            },
+            hud_visible: publisher.hud_visible,
         }
     }
 
@@ -151,6 +184,67 @@ impl AppState {
         payload
     }
 
+    pub fn publish_discord(
+        &self,
+        connection: DiscordConnectionState,
+        muted: bool,
+        deafened: bool,
+        channel: Option<DiscordChannel>,
+    ) -> DiscordVoiceState {
+        let mut publisher = self
+            .publisher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        publisher.revision = publisher.revision.wrapping_add(1);
+        publisher.discord = DiscordStateInternal {
+            connection: connection.clone(),
+            muted,
+            deafened,
+            channel: channel.clone(),
+        };
+
+        let payload = DiscordVoiceState {
+            revision: publisher.revision,
+            connection,
+            muted,
+            deafened,
+            channel,
+        };
+        let _ = self
+            .app
+            .emit(EVENT_DISCORD_VOICE_CHANGED, payload.clone());
+        payload
+    }
+
+    pub fn publish_hud_visibility(&self, visible: bool) -> HudVisibilityChanged {
+        let mut publisher = self
+            .publisher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        publisher.revision = publisher.revision.wrapping_add(1);
+        publisher.hud_visible = visible;
+
+        let payload = HudVisibilityChanged {
+            revision: publisher.revision,
+            visible,
+        };
+        let _ = self
+            .app
+            .emit(EVENT_HUD_VISIBILITY_CHANGED, payload.clone());
+        payload
+    }
+
+    pub fn set_hud_visible(&self, visible: bool) -> Result<(), String> {
+        let result = overlay_window::set_overlay_visible(&self.app, visible)
+            .map_err(|error| error.to_string());
+        self.publish_hud_visibility(visible);
+        result
+    }
+
+    pub fn move_overlay(&self, dx: i32, dy: i32) -> Result<(), String> {
+        overlay_window::move_overlay(&self.app, dx, dy).map_err(|error| error.to_string())
+    }
+
     /// Releases Command Mode and stops the hook from swallowing input.
     /// Safe to call multiple times and from the main event loop on exit.
     pub fn shutdown(&self) {
@@ -164,6 +258,7 @@ impl AppState {
                 .unwrap_or_else(PoisonError::into_inner);
             hook.running = false;
         }
+        self.discord.shutdown();
         // rdev 0.5.3 has no unlisten API. Deactivating the runtime makes the
         // callback pass events through immediately; process exit tears down
         // the OS hook.

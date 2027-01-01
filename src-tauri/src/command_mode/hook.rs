@@ -23,6 +23,7 @@ pub enum HookSignal {
         reason: CommandModeExitReason,
     },
     Action(CommandAction),
+    ToggleHud,
     HookFailed(String),
     PermissionDenied,
 }
@@ -84,6 +85,9 @@ fn process_key_event(
     }
     if let Some(action) = outcome.action {
         let _ = tx.send(HookSignal::Action(action));
+    }
+    if outcome.toggle_hud {
+        let _ = tx.send(HookSignal::ToggleHud);
     }
 
     if outcome.swallow {

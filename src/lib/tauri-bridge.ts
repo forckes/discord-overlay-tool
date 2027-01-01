@@ -5,13 +5,16 @@ export const EVENT_COMMAND_MODE_CHANGED = "command-mode-changed" as const;
 export const EVENT_COMMAND_MODE_ACTIVITY = "command-mode-activity" as const;
 export const EVENT_COMMAND_ACTION = "command-action" as const;
 export const EVENT_OVERLAY_STATUS_CHANGED = "overlay-status-changed" as const;
+export const EVENT_DISCORD_VOICE_CHANGED = "discord-voice-changed" as const;
+export const EVENT_HUD_VISIBILITY_CHANGED = "hud-visibility-changed" as const;
 
 export type CommandModeExitReason =
   | "escape"
   | "toggle"
   | "timeout"
   | "shutdown"
-  | "hookDisabled";
+  | "hookDisabled"
+  | "hide";
 
 export type AccessibilityStatus = "notRequired" | "granted" | "denied";
 
@@ -25,7 +28,33 @@ export type CommandAction =
   | { type: "mute" }
   | { type: "deafen" }
   | { type: "toggleScreenShare" }
-  | { type: "selectChannel"; index: number };
+  | { type: "selectChannel"; index: number }
+  | { type: "moveOverlay"; dx: number; dy: number };
+
+export type DiscordConnectionState =
+  | { state: "disconnected"; message: string }
+  | { state: "connecting"; attempt: number }
+  | { state: "authorizing" }
+  | { state: "connected" };
+
+export interface DiscordChannel {
+  id: string;
+  name: string;
+  guildId: string | null;
+}
+
+export interface DiscordVoiceState {
+  revision: number;
+  connection: DiscordConnectionState;
+  muted: boolean;
+  deafened: boolean;
+  channel: DiscordChannel | null;
+}
+
+export interface HudVisibilityChangedPayload {
+  revision: number;
+  visible: boolean;
+}
 
 export interface CommandModeState {
   active: boolean;
@@ -39,6 +68,8 @@ export interface OverlaySnapshot {
   commandMode: CommandModeState;
   hookStatus: HookStatus;
   accessibility: AccessibilityStatus;
+  discord: DiscordVoiceState;
+  hudVisible: boolean;
 }
 
 export interface CommandModeChangedPayload {
@@ -84,3 +115,7 @@ export const onCommandAction = (cb: (p: CommandActionPayload) => void): Promise<
   listen<CommandActionPayload>(EVENT_COMMAND_ACTION, (e) => cb(e.payload));
 export const onOverlayStatusChanged = (cb: (p: OverlayStatusPayload) => void): Promise<UnlistenFn> =>
   listen<OverlayStatusPayload>(EVENT_OVERLAY_STATUS_CHANGED, (e) => cb(e.payload));
+export const onDiscordVoiceChanged = (cb: (p: DiscordVoiceState) => void): Promise<UnlistenFn> =>
+  listen<DiscordVoiceState>(EVENT_DISCORD_VOICE_CHANGED, (e) => cb(e.payload));
+export const onHudVisibilityChanged = (cb: (p: HudVisibilityChangedPayload) => void): Promise<UnlistenFn> =>
+  listen<HudVisibilityChangedPayload>(EVENT_HUD_VISIBILITY_CHANGED, (e) => cb(e.payload));

@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use rdev::Key;
 
 use crate::contract::{CommandAction, CommandModeExitReason};
+use crate::overlay_window::MOVE_STEP_PX;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MachineOutcome {
@@ -12,10 +13,10 @@ pub struct MachineOutcome {
     pub action: Option<CommandAction>,
     /// Fresh keydown while active; resets the 10-second inactivity deadline.
     pub activity: bool,
+    pub toggle_hud: bool,
 }
 
 pub struct HookMachine {
-    alt_down: bool,
     pressed: HashSet<Key>,
     passthrough_up: HashSet<Key>,
     swallowed_down: HashSet<Key>,
@@ -32,13 +33,24 @@ impl Default for HookMachine {
 impl HookMachine {
     pub fn new() -> Self {
         Self {
-            alt_down: false,
             pressed: HashSet::new(),
             passthrough_up: HashSet::new(),
             swallowed_down: HashSet::new(),
             swallow_until_release: HashSet::new(),
             was_active: false,
         }
+    }
+
+    fn control_down(&self) -> bool {
+        self.pressed.contains(&Key::ControlLeft) || self.pressed.contains(&Key::ControlRight)
+    }
+
+    fn shift_down(&self) -> bool {
+        self.pressed.contains(&Key::ShiftLeft) || self.pressed.contains(&Key::ShiftRight)
+    }
+
+    fn command_chord(&self, key: Key) -> bool {
+        key == Key::Space && self.control_down() && self.shift_down()
     }
 
     pub fn handle(&mut self, key: Key, is_press: bool, active: bool) -> MachineOutcome {
@@ -50,14 +62,6 @@ impl HookMachine {
             self.exit_cleanup();
         }
 
-        if matches!(key, Key::Alt | Key::AltGr) {
-            if is_press {
-                self.alt_down = true;
-            } else {
-                self.alt_down = false;
-            }
-        }
-
         if is_press {
             let fresh = self.pressed.insert(key);
 
@@ -67,7 +71,11 @@ impl HookMachine {
             }
 
             if !active {
-                if fresh && self.alt_down && key == Key::KeyZ {
+                if !fresh {
+                    return outcome;
+                }
+
+                if self.command_chord(key) {
                     outcome.swallow = true;
                     outcome.enter = true;
                     self.passthrough_up = self
@@ -75,14 +83,23 @@ impl HookMachine {
                         .iter()
                         .copied()
                         .filter(|pressed_key| {
-                            *pressed_key != Key::KeyZ
+                            *pressed_key != Key::Space
                                 && !self.swallow_until_release.contains(pressed_key)
                         })
                         .collect();
                     self.swallowed_down.clear();
-                    self.swallowed_down.insert(Key::KeyZ);
+                    self.swallowed_down.insert(Key::Space);
                     self.was_active = true;
+                    return outcome;
                 }
+
+                if key == Key::KeyH && self.control_down() && self.shift_down() {
+                    outcome.swallow = true;
+                    outcome.toggle_hud = true;
+                    self.swallow_until_release.insert(Key::KeyH);
+                    return outcome;
+                }
+
                 return outcome;
             }
 
@@ -100,9 +117,17 @@ impl HookMachine {
                 return outcome;
             }
 
-            if key == Key::KeyZ && self.alt_down {
+            if self.command_chord(key) {
                 outcome.swallow = true;
                 outcome.exit = Some(CommandModeExitReason::Toggle);
+                self.swallowed_down.insert(key);
+                self.exit_cleanup();
+                return outcome;
+            }
+
+            if key == Key::KeyH {
+                outcome.swallow = true;
+                outcome.exit = Some(CommandModeExitReason::Hide);
                 self.swallowed_down.insert(key);
                 self.exit_cleanup();
                 return outcome;
@@ -120,6 +145,27 @@ impl HookMachine {
                 Key::Num3 => Some(CommandAction::SelectChannel { index: 3 }),
                 Key::Num4 => Some(CommandAction::SelectChannel { index: 4 }),
                 Key::Num5 => Some(CommandAction::SelectChannel { index: 5 }),
+                Key::Num6 => Some(CommandAction::SelectChannel { index: 6 }),
+                Key::Num7 => Some(CommandAction::SelectChannel { index: 7 }),
+                Key::Num8 => Some(CommandAction::SelectChannel { index: 8 }),
+                Key::Num9 => Some(CommandAction::SelectChannel { index: 9 }),
+                Key::Num0 => Some(CommandAction::SelectChannel { index: 10 }),
+                Key::UpArrow => Some(CommandAction::MoveOverlay {
+                    dx: 0,
+                    dy: -MOVE_STEP_PX,
+                }),
+                Key::DownArrow => Some(CommandAction::MoveOverlay {
+                    dx: 0,
+                    dy: MOVE_STEP_PX,
+                }),
+                Key::LeftArrow => Some(CommandAction::MoveOverlay {
+                    dx: -MOVE_STEP_PX,
+                    dy: 0,
+                }),
+                Key::RightArrow => Some(CommandAction::MoveOverlay {
+                    dx: MOVE_STEP_PX,
+                    dy: 0,
+                }),
                 _ => None,
             };
             return outcome;
@@ -173,28 +219,70 @@ mod tests {
         machine.handle(key, false, active)
     }
 
+    fn press_chord(machine: &mut HookMachine, key: Key, active: bool) -> MachineOutcome {
+        assert!(!press(machine, Key::ControlLeft, active).swallow);
+        assert!(!press(machine, Key::ShiftLeft, active).swallow);
+        press(machine, key, active)
+    }
+
     fn enter_command_mode(machine: &mut HookMachine) {
-        let alt = press(machine, Key::Alt, false);
-        assert!(!alt.swallow);
-        assert!(!alt.enter);
-        let z = press(machine, Key::KeyZ, false);
-        assert!(z.swallow);
-        assert!(z.enter);
-        assert!(!z.activity);
+        let ctrl = press(machine, Key::ControlLeft, false);
+        assert!(!ctrl.swallow);
+        let shift = press(machine, Key::ShiftLeft, false);
+        assert!(!shift.swallow);
+        let space = press(machine, Key::Space, false);
+        assert!(space.swallow);
+        assert!(space.enter);
+        assert!(!space.activity);
+        assert!(!space.toggle_hud);
     }
 
     #[test]
-    fn enters_on_alt_z_and_swallows_trigger() {
+    fn enters_on_ctrl_shift_space_and_swallows_trigger() {
         let mut machine = HookMachine::new();
         enter_command_mode(&mut machine);
     }
 
     #[test]
-    fn ignores_z_without_alt() {
+    fn ignores_space_without_chord() {
         let mut machine = HookMachine::new();
-        let outcome = press(&mut machine, Key::KeyZ, false);
-        assert!(!outcome.swallow);
+        assert!(!press(&mut machine, Key::ControlLeft, false).enter);
+        let space = press(&mut machine, Key::Space, false);
+        assert!(!space.swallow);
+        assert!(!space.enter);
+        assert!(!release(&mut machine, Key::Space, false).swallow);
+        assert!(!release(&mut machine, Key::ControlLeft, false).swallow);
+
+        let ctrl_only = {
+            press(&mut machine, Key::ControlRight, false);
+            let outcome = press(&mut machine, Key::Space, false);
+            release(&mut machine, Key::Space, false);
+            release(&mut machine, Key::ControlRight, false);
+            outcome
+        };
+        assert!(!ctrl_only.swallow);
+        assert!(!ctrl_only.enter);
+    }
+
+    #[test]
+    fn global_ctrl_shift_h_toggles_hud_and_does_not_refire_on_repeat() {
+        let mut machine = HookMachine::new();
+        let outcome = press_chord(&mut machine, Key::KeyH, false);
+        assert!(outcome.swallow);
+        assert!(outcome.toggle_hud);
         assert!(!outcome.enter);
+
+        let repeat = press(&mut machine, Key::KeyH, false);
+        assert!(repeat.swallow);
+        assert!(!repeat.toggle_hud);
+
+        assert!(release(&mut machine, Key::KeyH, false).swallow);
+        assert!(!release(&mut machine, Key::ShiftLeft, false).swallow);
+        assert!(!release(&mut machine, Key::ControlLeft, false).swallow);
+
+        // After release, a fresh chord works again.
+        let again = press_chord(&mut machine, Key::KeyH, false);
+        assert!(again.toggle_hud);
     }
 
     #[test]
@@ -226,6 +314,39 @@ mod tests {
             (Key::Num3, CommandAction::SelectChannel { index: 3 }),
             (Key::Num4, CommandAction::SelectChannel { index: 4 }),
             (Key::Num5, CommandAction::SelectChannel { index: 5 }),
+            (Key::Num6, CommandAction::SelectChannel { index: 6 }),
+            (Key::Num7, CommandAction::SelectChannel { index: 7 }),
+            (Key::Num8, CommandAction::SelectChannel { index: 8 }),
+            (Key::Num9, CommandAction::SelectChannel { index: 9 }),
+            (Key::Num0, CommandAction::SelectChannel { index: 10 }),
+            (
+                Key::UpArrow,
+                CommandAction::MoveOverlay {
+                    dx: 0,
+                    dy: -MOVE_STEP_PX,
+                },
+            ),
+            (
+                Key::DownArrow,
+                CommandAction::MoveOverlay {
+                    dx: 0,
+                    dy: MOVE_STEP_PX,
+                },
+            ),
+            (
+                Key::LeftArrow,
+                CommandAction::MoveOverlay {
+                    dx: -MOVE_STEP_PX,
+                    dy: 0,
+                },
+            ),
+            (
+                Key::RightArrow,
+                CommandAction::MoveOverlay {
+                    dx: MOVE_STEP_PX,
+                    dy: 0,
+                },
+            ),
         ];
 
         for (key, expected) in cases {
@@ -250,19 +371,30 @@ mod tests {
     }
 
     #[test]
-    fn alt_z_toggles_exit() {
+    fn h_exits_hide() {
         let mut machine = HookMachine::new();
         enter_command_mode(&mut machine);
 
-        // Release the initial Alt+Z so the toggle is a fresh key chord;
-        // auto-repeat of the held Z is intentionally ignored.
-        assert!(release(&mut machine, Key::KeyZ, true).swallow);
-        assert!(!release(&mut machine, Key::Alt, true).swallow);
-        let alt = press(&mut machine, Key::Alt, true);
-        assert!(alt.swallow);
-        assert!(alt.activity);
+        let outcome = press(&mut machine, Key::KeyH, true);
+        assert!(outcome.swallow);
+        assert_eq!(outcome.exit, Some(CommandModeExitReason::Hide));
+        assert!(!outcome.activity);
+        assert!(release(&mut machine, Key::KeyH, false).swallow);
+    }
 
-        let outcome = press(&mut machine, Key::KeyZ, true);
+    #[test]
+    fn ctrl_shift_space_toggles_exit() {
+        let mut machine = HookMachine::new();
+        enter_command_mode(&mut machine);
+
+        // Release the initial trigger so a fresh chord press can exit.
+        assert!(release(&mut machine, Key::Space, true).swallow);
+        assert!(!release(&mut machine, Key::ShiftLeft, true).swallow);
+        assert!(!release(&mut machine, Key::ControlLeft, true).swallow);
+
+        assert!(press(&mut machine, Key::ControlLeft, true).swallow);
+        assert!(press(&mut machine, Key::ShiftLeft, true).swallow);
+        let outcome = press(&mut machine, Key::Space, true);
         assert!(outcome.swallow);
         assert_eq!(outcome.exit, Some(CommandModeExitReason::Toggle));
         assert!(!outcome.activity);
@@ -301,35 +433,6 @@ mod tests {
     }
 
     #[test]
-    fn held_z_after_exit_does_not_retrigger_or_leak() {
-        let mut machine = HookMachine::new();
-        enter_command_mode(&mut machine);
-        let alt_up = release(&mut machine, Key::Alt, true);
-        assert!(!alt_up.swallow);
-
-        let exit = press(&mut machine, Key::Escape, true);
-        assert_eq!(exit.exit, Some(CommandModeExitReason::Escape));
-
-        // Alt is still tracked as down if it was re-pressed? Ensure explicit Alt
-        // press does not let auto-repeat Z re-enter while Z remains held.
-        let alt = press(&mut machine, Key::Alt, false);
-        assert!(!alt.swallow);
-        let repeat = press(&mut machine, Key::KeyZ, false);
-        assert!(repeat.swallow);
-        assert!(!repeat.enter);
-
-        let z_up = release(&mut machine, Key::KeyZ, false);
-        assert!(z_up.swallow);
-
-        // After release, a fresh Alt+Z works again.
-        let _ = release(&mut machine, Key::Alt, false);
-        let alt = press(&mut machine, Key::Alt, false);
-        assert!(!alt.swallow);
-        let z = press(&mut machine, Key::KeyZ, false);
-        assert!(z.enter);
-    }
-
-    #[test]
     fn timeout_cleanup_latches_held_keys_on_next_event() {
         let mut machine = HookMachine::new();
         enter_command_mode(&mut machine);
@@ -340,12 +443,36 @@ mod tests {
         let next = release(&mut machine, Key::KeyM, false);
         assert!(next.swallow);
 
-        // Z was also still held when the mode timed out; its release is swallowed.
-        let z_up = release(&mut machine, Key::KeyZ, false);
-        assert!(z_up.swallow);
+        // Space was also still held when the mode timed out; its release is swallowed.
+        let space_up = release(&mut machine, Key::Space, false);
+        assert!(space_up.swallow);
 
-        // The latch is cleared after release.
-        let alt_up = release(&mut machine, Key::Alt, false);
-        assert!(!alt_up.swallow);
+        // Modifier keys were passthrough; releases pass through.
+        assert!(!release(&mut machine, Key::ShiftLeft, false).swallow);
+        assert!(!release(&mut machine, Key::ControlLeft, false).swallow);
+    }
+
+    #[test]
+    fn held_ctrl_shift_space_after_timeout_does_not_reenter_until_fresh_press() {
+        let mut machine = HookMachine::new();
+        enter_command_mode(&mut machine);
+
+        // Timeout: next event (auto-repeat of the still-held Space) observes inactive.
+        let repeat = press(&mut machine, Key::Space, false);
+        assert!(repeat.swallow);
+        assert!(!repeat.enter);
+
+        // Still held: further repeat cannot re-enter.
+        let repeat_again = press(&mut machine, Key::Space, false);
+        assert!(repeat_again.swallow);
+        assert!(!repeat_again.enter);
+
+        // Release clears the latch.
+        assert!(release(&mut machine, Key::Space, false).swallow);
+
+        // Fresh press with modifiers still held enters again.
+        let fresh = press(&mut machine, Key::Space, false);
+        assert!(fresh.swallow);
+        assert!(fresh.enter);
     }
 }

@@ -1,0 +1,6 @@
+﻿[target.x86_64-pc-windows-gnu]
+linker = "C:\\mingw64\\bin\\x86_64-w64-mingw32-gcc.exe"
+rustflags = [
+  "-L", "native=C:\\mingw64\\x86_64-w64-mingw32\\lib",
+  "-L", "native=C:\\mingw64\\lib\\gcc\\x86_64-w64-mingw32\\16.2.0"
+]

@@ -4,6 +4,8 @@ pub const EVENT_COMMAND_MODE_CHANGED: &str = "command-mode-changed";
 pub const EVENT_COMMAND_MODE_ACTIVITY: &str = "command-mode-activity";
 pub const EVENT_COMMAND_ACTION: &str = "command-action";
 pub const EVENT_OVERLAY_STATUS_CHANGED: &str = "overlay-status-changed";
+pub const EVENT_DISCORD_VOICE_CHANGED: &str = "discord-voice-changed";
+pub const EVENT_HUD_VISIBILITY_CHANGED: &str = "hud-visibility-changed";
 
 pub const COMMAND_MODE_TIMEOUT_MS: u64 = 10_000;
 
@@ -15,6 +17,7 @@ pub enum CommandModeExitReason {
     Timeout,
     Shutdown,
     HookDisabled,
+    Hide,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -41,6 +44,7 @@ pub enum CommandAction {
     Deafen,
     ToggleScreenShare,
     SelectChannel { index: u8 },
+    MoveOverlay { dx: i32, dy: i32 },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,6 +63,8 @@ pub struct OverlaySnapshot {
     pub command_mode: CommandModeState,
     pub hook_status: HookStatus,
     pub accessibility: AccessibilityStatus,
+    pub discord: DiscordVoiceState,
+    pub hud_visible: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -92,4 +98,38 @@ pub struct OverlayStatus {
     pub revision: u64,
     pub hook_status: HookStatus,
     pub accessibility: AccessibilityStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum DiscordConnectionState {
+    Disconnected { message: String },
+    Connecting { attempt: u32 },
+    Authorizing,
+    Connected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscordChannel {
+    pub id: String,
+    pub name: String,
+    pub guild_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscordVoiceState {
+    pub revision: u64,
+    pub connection: DiscordConnectionState,
+    pub muted: bool,
+    pub deafened: bool,
+    pub channel: Option<DiscordChannel>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HudVisibilityChanged {
+    pub revision: u64,
+    pub visible: bool,
 }

@@ -86,6 +86,28 @@ impl CommandModeRuntime {
         }
     }
 
+    /// Resets the inactivity deadline to `now_ms + timeout` if Command Mode is
+    /// still active. Returns the new epoch expiry timestamp in milliseconds.
+    pub fn reset_deadline(&self, now_ms: u64) -> Option<u64> {
+        let new_deadline = now_ms.saturating_add(self.timeout_ms);
+        let mut current = self.deadline_ms.load(Ordering::Acquire);
+
+        loop {
+            if current == 0 || current <= now_ms {
+                return None;
+            }
+            match self.deadline_ms.compare_exchange_weak(
+                current,
+                new_deadline,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(self.start_epoch_ms.saturating_add(new_deadline)),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     /// Clears the deadline if it has elapsed. Returns true only for the caller
     /// that actually performed the active -> inactive transition.
     pub fn expire_if_due(&self) -> bool {

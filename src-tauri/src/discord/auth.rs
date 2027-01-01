@@ -16,6 +16,7 @@ pub struct CachedToken {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at_ms: u64,
+    #[serde(default)]
     pub scopes: Vec<String>,
 }
 

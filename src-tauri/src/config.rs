@@ -8,7 +8,9 @@ use tauri::{AppHandle, Manager};
 
 use crate::channels::{self, DiscordChannelInfo};
 use crate::contract::{
-    ChannelOrderMode, HotkeyMode, KeybindAction, KeybindMap, CONFIG_SCHEMA_VERSION,
+    ChannelOrderMode, HotkeyMode, KeybindAction, KeybindMap, PinnedChatDisplayMode,
+    PinnedChatHeightPreset, PresenceOverride, CONFIG_SCHEMA_VERSION, TOAST_TIMEOUT_DEFAULT_MS,
+    TOAST_TIMEOUT_MAX_MS, TOAST_TIMEOUT_MIN_MS,
 };
 
 pub const MAX_SAVED_CHANNELS: usize = 10;
@@ -165,6 +167,19 @@ pub struct AppConfig {
     pub voice_channels: Vec<SavedVoiceChannel>,
     /// Legacy, read-only after migration.
     pub channel_order_mode: ChannelOrderMode,
+    pub close_sheet_on_action: bool,
+    pub notifications_enabled: bool,
+    pub notify_dms: bool,
+    pub toast_timeout_ms: u64,
+    pub presence_override: PresenceOverride,
+    pub pinned_chat_channel_id: Option<String>,
+    pub pinned_chat_webhook_url: Option<String>,
+    pub pinned_chat_display_mode: PinnedChatDisplayMode,
+    pub pinned_chat_auto_hide_sec: u32,
+    /// Three-tier pinned mini-chat height budget: compact / standard / tall.
+    pub pinned_chat_height_preset: PinnedChatHeightPreset,
+    /// Discord bot token for REST message sending (`Authorization: Bot …`).
+    pub bot_token: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -178,8 +193,35 @@ impl Default for AppConfig {
             guilds: BTreeMap::new(),
             voice_channels: Vec::new(),
             channel_order_mode: ChannelOrderMode::default(),
+            close_sheet_on_action: true,
+            notifications_enabled: true,
+            notify_dms: true,
+            toast_timeout_ms: TOAST_TIMEOUT_DEFAULT_MS,
+            presence_override: PresenceOverride::Auto,
+            pinned_chat_channel_id: None,
+            pinned_chat_webhook_url: None,
+            pinned_chat_display_mode: PinnedChatDisplayMode::Always,
+            pinned_chat_auto_hide_sec: 8,
+            pinned_chat_height_preset: PinnedChatHeightPreset::Standard,
+            bot_token: None,
         }
     }
+}
+
+/// Trims, strips a leading `Bot ` prefix, maps blank values to `None`, and
+/// rejects values that still contain whitespace.
+fn normalize_bot_token(token: Option<String>) -> Option<String> {
+    let trimmed = token?.trim().to_string();
+    let stripped = trimmed.strip_prefix("Bot ").unwrap_or(&trimmed).trim();
+    if stripped.is_empty() || stripped.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
+pub fn valid_webhook_url(url: &str) -> bool {
+    url.starts_with("https://discord.com/api/webhooks/")
+        || url.starts_with("https://discordapp.com/api/webhooks/")
 }
 
 impl AppConfig {
@@ -292,6 +334,22 @@ impl AppConfig {
             }
         }
         self.guilds = profiles;
+
+        self.toast_timeout_ms = self
+            .toast_timeout_ms
+            .clamp(TOAST_TIMEOUT_MIN_MS, TOAST_TIMEOUT_MAX_MS);
+        self.pinned_chat_channel_id = self
+            .pinned_chat_channel_id
+            .take()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+        self.pinned_chat_webhook_url = self
+            .pinned_chat_webhook_url
+            .take()
+            .map(|url| url.trim().to_string())
+            .filter(|url| !url.is_empty() && valid_webhook_url(url));
+        self.pinned_chat_auto_hide_sec = self.pinned_chat_auto_hide_sec.clamp(2, 60);
+        self.bot_token = normalize_bot_token(self.bot_token.take());
     }
 
     /// Records a joined voice channel according to the active ordering mode.
@@ -509,6 +567,270 @@ mod tests {
             ))
         );
         assert!(config.keybinds.direct_mute.is_none());
+        assert_eq!(
+            config.pinned_chat_height_preset,
+            PinnedChatHeightPreset::Standard
+        );
+    }
+
+    #[test]
+    fn v4_config_migrates_to_v7_with_phase5_defaults() {
+        let legacy = r#"{
+            "schemaVersion": 4,
+            "overlayPosition": {"x": 900, "y": 40},
+            "hotkeyMode": "both",
+            "keybinds": {
+                "openCommandSheet": {"modifiers": ["Ctrl", "Shift"], "key": "Space"},
+                "directMute": {"modifiers": ["Alt"], "key": "Numpad5"}
+            },
+            "lastActiveGuildId": "900",
+            "guilds": {
+                "900": {
+                    "guildName": "My Server",
+                    "orderedChannelIds": ["111", "222"],
+                    "hiddenChannelIds": ["222"],
+                    "channelNames": {"111": "general", "222": "raid-2"},
+                    "updatedAtMs": 1234
+                }
+            },
+            "voiceChannels": [],
+            "channelOrderMode": "manual"
+        }"#;
+        let config = parse_config(legacy.as_bytes()).unwrap();
+        assert_eq!(config.schema_version, CONFIG_SCHEMA_VERSION);
+        assert_eq!(config.schema_version, 7);
+        assert_eq!(
+            config.pinned_chat_height_preset,
+            PinnedChatHeightPreset::Standard
+        );
+        assert!(config.close_sheet_on_action);
+        assert!(config.notifications_enabled);
+        assert!(config.notify_dms);
+        assert_eq!(config.toast_timeout_ms, TOAST_TIMEOUT_DEFAULT_MS);
+        assert_eq!(config.presence_override, PresenceOverride::Auto);
+        assert!(config.pinned_chat_channel_id.is_none());
+        assert!(config.pinned_chat_webhook_url.is_none());
+        assert!(config.bot_token.is_none());
+        assert!(config.keybinds.direct_chat_scroll_up.is_none());
+        assert!(config.keybinds.direct_chat_scroll_down.is_none());
+
+        // Existing data survives untouched.
+        assert_eq!(
+            config.overlay_position,
+            Some(OverlayPosition { x: 900, y: 40 })
+        );
+        assert_eq!(config.hotkey_mode, HotkeyMode::Both);
+        assert_eq!(
+            config.keybinds.direct_mute,
+            Some(KeyChord::new(&[KeybindModifier::Alt], "Numpad5"))
+        );
+        let profile = config.guild("900").unwrap();
+        assert_eq!(
+            profile.ordered_channel_ids,
+            vec!["111".to_string(), "222".to_string()]
+        );
+        assert_eq!(profile.hidden_channel_ids, vec!["222".to_string()]);
+        assert_eq!(profile.channel_names.get("111").map(String::as_str), Some("general"));
+        assert_eq!(profile.updated_at_ms, 1234);
+    }
+
+    #[test]
+    fn v5_config_migrates_to_v7_with_phase6_defaults() {
+        let legacy = r#"{
+            "schemaVersion": 5,
+            "overlayPosition": {"x": 640, "y": 120},
+            "hotkeyMode": "both",
+            "keybinds": {
+                "openCommandSheet": {"modifiers": ["Ctrl", "Shift"], "key": "Space"},
+                "directMute": {"modifiers": ["Alt"], "key": "Numpad5"},
+                "directSendChat": {"modifiers": ["Ctrl", "Shift"], "key": "KeyT"}
+            },
+            "lastActiveGuildId": "900",
+            "guilds": {
+                "900": {
+                    "guildName": "My Server",
+                    "orderedChannelIds": ["111", "222"],
+                    "hiddenChannelIds": ["222"],
+                    "channelNames": {"111": "general", "222": "raid-2"},
+                    "updatedAtMs": 4321
+                }
+            },
+            "voiceChannels": [],
+            "channelOrderMode": "manual",
+            "closeSheetOnAction": false,
+            "notificationsEnabled": false,
+            "notifyDms": false,
+            "toastTimeoutMs": 5000,
+            "presenceOverride": "quiet",
+            "pinnedChatChannelId": "111",
+            "pinnedChatWebhookUrl": "https://discord.com/api/webhooks/1/token",
+            "pinnedChatDisplayMode": "onActivity",
+            "pinnedChatAutoHideSec": 12
+        }"#;
+        let config = parse_config(legacy.as_bytes()).unwrap();
+        assert_eq!(config.schema_version, CONFIG_SCHEMA_VERSION);
+        assert_eq!(config.schema_version, 7);
+        assert_eq!(
+            config.pinned_chat_height_preset,
+            PinnedChatHeightPreset::Standard
+        );
+        assert!(config.bot_token.is_none());
+        assert!(config.keybinds.direct_chat_scroll_up.is_none());
+        assert!(config.keybinds.direct_chat_scroll_down.is_none());
+
+        // Existing data survives untouched.
+        assert_eq!(
+            config.overlay_position,
+            Some(OverlayPosition { x: 640, y: 120 })
+        );
+        assert_eq!(config.hotkey_mode, HotkeyMode::Both);
+        assert!(!config.close_sheet_on_action);
+        assert_eq!(config.toast_timeout_ms, 5000);
+        assert_eq!(config.presence_override, PresenceOverride::Quiet);
+        assert_eq!(config.pinned_chat_channel_id.as_deref(), Some("111"));
+        assert_eq!(config.pinned_chat_display_mode, PinnedChatDisplayMode::OnActivity);
+        assert_eq!(config.pinned_chat_auto_hide_sec, 12);
+        assert_eq!(
+            config.keybinds.direct_mute,
+            Some(KeyChord::new(&[KeybindModifier::Alt], "Numpad5"))
+        );
+        assert_eq!(
+            config.keybinds.direct_send_chat,
+            Some(KeyChord::new(
+                &[KeybindModifier::Ctrl, KeybindModifier::Shift],
+                "KeyT"
+            ))
+        );
+        let profile = config.guild("900").unwrap();
+        assert_eq!(
+            profile.ordered_channel_ids,
+            vec!["111".to_string(), "222".to_string()]
+        );
+        assert_eq!(profile.hidden_channel_ids, vec!["222".to_string()]);
+        assert_eq!(profile.channel_names.get("111").map(String::as_str), Some("general"));
+        assert_eq!(profile.updated_at_ms, 4321);
+    }
+
+    #[test]
+    fn v6_config_migrates_to_v7_with_pinned_chat_height_defaults() {
+        let legacy = r#"{
+            "schemaVersion": 6,
+            "overlayPosition": {"x": 300, "y": 90},
+            "closeSheetOnAction": false,
+            "pinnedChatChannelId": "111",
+            "pinnedChatDisplayMode": "onActivity",
+            "pinnedChatAutoHideSec": 14,
+            "botToken": "Bot abc.def"
+        }"#;
+        let config = parse_config(legacy.as_bytes()).unwrap();
+        assert_eq!(config.schema_version, CONFIG_SCHEMA_VERSION);
+        assert_eq!(config.schema_version, 7);
+        // Backward-compatible: schema v6 files have no preset and get `standard`.
+        assert_eq!(
+            config.pinned_chat_height_preset,
+            PinnedChatHeightPreset::Standard
+        );
+        assert_eq!(
+            config.pinned_chat_height_preset.height_px(),
+            168.0,
+            "standard is the 1.5x default budget"
+        );
+        assert_eq!(
+            config.overlay_position,
+            Some(OverlayPosition { x: 300, y: 90 })
+        );
+        assert!(!config.close_sheet_on_action);
+        assert_eq!(config.pinned_chat_channel_id.as_deref(), Some("111"));
+        assert_eq!(config.pinned_chat_auto_hide_sec, 14);
+        assert_eq!(config.bot_token.as_deref(), Some("abc.def"));
+    }
+
+    #[test]
+    fn pinned_chat_height_preset_parses_all_three_tiers() {
+        let expected = [
+            ("compact", PinnedChatHeightPreset::Compact, 112.0),
+            ("standard", PinnedChatHeightPreset::Standard, 168.0),
+            ("tall", PinnedChatHeightPreset::Tall, 216.0),
+        ];
+        for (label, preset, height) in expected {
+            let json = format!(
+                r#"{{"schemaVersion": 7, "pinnedChatHeightPreset": "{label}"}}"#
+            );
+            let config = parse_config(json.as_bytes()).unwrap();
+            assert_eq!(config.pinned_chat_height_preset, preset);
+            assert_eq!(config.pinned_chat_height_preset.height_px(), height);
+        }
+
+        let json = r#"{"schemaVersion": 7}"#;
+        let config = parse_config(json.as_bytes()).unwrap();
+        assert_eq!(
+            config.pinned_chat_height_preset,
+            PinnedChatHeightPreset::Standard
+        );
+    }
+
+    #[test]
+    fn bot_token_normalization_strips_prefix_and_blank() {
+        let json = r#"{"schemaVersion": 5, "botToken": "  Bot abc.def.ghi  "}"#;
+        let config = parse_config(json.as_bytes()).unwrap();
+        assert_eq!(config.bot_token.as_deref(), Some("abc.def.ghi"));
+
+        let json = r#"{"schemaVersion": 6, "botToken": "   "}"#;
+        let config = parse_config(json.as_bytes()).unwrap();
+        assert!(config.bot_token.is_none());
+
+        let json = r#"{"schemaVersion": 6, "botToken": "abc def"}"#;
+        let config = parse_config(json.as_bytes()).unwrap();
+        assert!(config.bot_token.is_none());
+
+        let json = r#"{"schemaVersion": 6, "botToken": " plain-token "}"#;
+        let config = parse_config(json.as_bytes()).unwrap();
+        assert_eq!(config.bot_token.as_deref(), Some("plain-token"));
+    }
+
+    #[test]
+    fn phase5_config_normalizes_toast_timeout_and_pinned_fields() {
+        let json = r#"{
+            "schemaVersion": 5,
+            "toastTimeoutMs": 999999,
+            "pinnedChatChannelId": "  ",
+            "pinnedChatWebhookUrl": "https://example.com/hook"
+        }"#;
+        let config = parse_config(json.as_bytes()).unwrap();
+        assert_eq!(config.toast_timeout_ms, TOAST_TIMEOUT_MAX_MS);
+        assert!(config.pinned_chat_channel_id.is_none());
+        assert!(config.pinned_chat_webhook_url.is_none());
+
+        let json = r#"{
+            "schemaVersion": 5,
+            "toastTimeoutMs": 1,
+            "pinnedChatChannelId": " 123 ",
+            "pinnedChatWebhookUrl": "https://discord.com/api/webhooks/1/token"
+        }"#;
+        let config = parse_config(json.as_bytes()).unwrap();
+        assert_eq!(config.toast_timeout_ms, TOAST_TIMEOUT_MIN_MS);
+        assert_eq!(config.pinned_chat_channel_id.as_deref(), Some("123"));
+        assert_eq!(
+            config.pinned_chat_webhook_url.as_deref(),
+            Some("https://discord.com/api/webhooks/1/token")
+        );
+    }
+
+    #[test]
+    fn pinned_chat_display_mode_defaults_and_normalizes() {
+        let json = r#"{
+            "schemaVersion": 5,
+            "pinnedChatDisplayMode": "onActivity",
+            "pinnedChatAutoHideSec": 1
+        }"#;
+        let config = parse_config(json.as_bytes()).unwrap();
+        assert_eq!(config.pinned_chat_display_mode, PinnedChatDisplayMode::OnActivity);
+        assert_eq!(config.pinned_chat_auto_hide_sec, 2);
+
+        let json = r#"{"schemaVersion": 5, "pinnedChatAutoHideSec": 99}"#;
+        let config = parse_config(json.as_bytes()).unwrap();
+        assert_eq!(config.pinned_chat_display_mode, PinnedChatDisplayMode::Always);
+        assert_eq!(config.pinned_chat_auto_hide_sec, 60);
     }
 
     #[test]
@@ -767,6 +1089,7 @@ mod tests {
                 saved("b", "b"),
             ],
             channel_order_mode: ChannelOrderMode::Auto,
+            ..AppConfig::default()
         };
         for index in 0..(MAX_GUILDS + 4) {
             let mut profile = GuildChannelConfig::default();

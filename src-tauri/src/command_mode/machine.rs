@@ -9,6 +9,11 @@ use super::keymap::{HotkeyIntent, KeyId, Keymap, ModifierMask};
 pub struct HookContext {
     pub active: bool,
     pub expanded: bool,
+    pub hidden_view_open: bool,
+    pub toast_visible: bool,
+    pub toast_expanded: bool,
+    pub mini_chat_pinned: bool,
+    pub text_input_active: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -104,14 +109,17 @@ impl HookMachine {
     fn action_for_key(
         &self,
         key: KeyId,
-        expanded: bool,
+        ctx: HookContext,
         held: ModifierMask,
         keymap: &Keymap,
     ) -> Option<CommandAction> {
+        // Chord resolution always uses the physical key (exact match).
         if matches!(keymap.resolve(key, held), Some(HotkeyIntent::OpenSettings)) {
             return Some(CommandAction::OpenSettings);
         }
-        match key {
+        let expanded = ctx.expanded;
+        let command_key = key.command_alias();
+        match command_key {
             KeyId::KeyM => Some(CommandAction::Mute),
             KeyId::KeyD => Some(CommandAction::Deafen),
             KeyId::KeyS => Some(CommandAction::ToggleScreenShare),
@@ -128,20 +136,73 @@ impl HookMachine {
             KeyId::Digit9 => Some(CommandAction::SelectChannel { index: 8 }),
             KeyId::Digit0 => Some(CommandAction::SelectChannel { index: 9 }),
             KeyId::Up | KeyId::Down | KeyId::Left | KeyId::Right => {
-                self.arrow_action(key, expanded)
+                self.arrow_action(command_key, expanded)
             }
-            // Enter while `active && expanded` selects the highlighted channel
-            // regardless of held modifiers. Collapsed: swallowed, no action.
-            KeyId::Return | KeyId::NumpadEnter => {
-                if expanded {
-                    Some(CommandAction::SelectHighlightedChannel { channel_id: None })
+            // X prefers dismissing a visible toast over hiding a channel.
+            KeyId::KeyX => {
+                if ctx.toast_visible {
+                    Some(CommandAction::DismissToast { message_id: None })
+                } else if expanded {
+                    Some(CommandAction::HideHighlightedChannel { channel_id: None })
                 } else {
                     None
                 }
             }
-            KeyId::Delete | KeyId::Backspace | KeyId::KeyX => {
+            KeyId::Delete | KeyId::Backspace => {
                 if expanded {
                     Some(CommandAction::HideHighlightedChannel { channel_id: None })
+                } else {
+                    None
+                }
+            }
+            KeyId::KeyE => {
+                if ctx.toast_visible {
+                    Some(CommandAction::ExpandToast { message_id: None })
+                } else {
+                    None
+                }
+            }
+            KeyId::KeyT => {
+                if ctx.mini_chat_pinned {
+                    Some(CommandAction::FocusMiniChatReply)
+                } else {
+                    None
+                }
+            }
+            KeyId::KeyP => {
+                if expanded {
+                    Some(CommandAction::TogglePinChannel { channel_id: None })
+                } else {
+                    None
+                }
+            }
+            // PageUp/PageDown scroll the pinned mini-chat only while active and
+            // pinned; unpinned they are swallowed with no action.
+            KeyId::PageUp => {
+                if ctx.mini_chat_pinned {
+                    Some(CommandAction::ScrollChatUp)
+                } else {
+                    None
+                }
+            }
+            KeyId::PageDown => {
+                if ctx.mini_chat_pinned {
+                    Some(CommandAction::ScrollChatDown)
+                } else {
+                    None
+                }
+            }
+            // Enter resolution order: join (expanded) > restore (hidden view)
+            // > expand toast (collapsed with a visible toast) > swallowed.
+            KeyId::Return => {
+                if expanded {
+                    if ctx.hidden_view_open {
+                        Some(CommandAction::RestoreHighlightedChannel { channel_id: None })
+                    } else {
+                        Some(CommandAction::SelectHighlightedChannel { channel_id: None })
+                    }
+                } else if ctx.toast_visible {
+                    Some(CommandAction::ExpandToast { message_id: None })
                 } else {
                     None
                 }
@@ -182,6 +243,16 @@ impl HookMachine {
         // handling the current event so held keys cannot leak repeats.
         if self.was_active && !ctx.active {
             self.exit_cleanup();
+        }
+
+        // Text Input Mode suspends the hook; belt-and-braces: even if an event
+        // reaches the machine while text input is active, swallow it without
+        // dispatching any Command Mode action.
+        if ctx.text_input_active {
+            return MachineOutcome {
+                swallow: true,
+                ..MachineOutcome::default()
+            };
         }
 
         if is_press {
@@ -281,7 +352,7 @@ impl HookMachine {
             outcome.swallow = true;
             outcome.activity = true;
             self.swallowed_down.insert(key);
-            outcome.action = self.action_for_key(key, ctx.expanded, held, keymap);
+            outcome.action = self.action_for_key(key, ctx, held, keymap);
             if matches!(outcome.action, Some(CommandAction::OpenSettings)) {
                 outcome.open_settings = true;
             }
@@ -357,7 +428,16 @@ mod tests {
         expanded: bool,
         keymap: &Keymap,
     ) -> MachineOutcome {
-        machine.handle(key, true, HookContext { active, expanded }, keymap)
+        machine.handle(
+            key,
+            true,
+            HookContext {
+                active,
+                expanded,
+                ..HookContext::default()
+            },
+            keymap,
+        )
     }
 
     fn release(
@@ -367,7 +447,16 @@ mod tests {
         expanded: bool,
         keymap: &Keymap,
     ) -> MachineOutcome {
-        machine.handle(key, false, HookContext { active, expanded }, keymap)
+        machine.handle(
+            key,
+            false,
+            HookContext {
+                active,
+                expanded,
+                ..HookContext::default()
+            },
+            keymap,
+        )
     }
 
     fn press_chord(
@@ -964,6 +1053,171 @@ mod tests {
     }
 
     #[test]
+    fn phase5_keys_only_resolve_while_active_and_pass_through_when_inactive() {
+        let keymap = default_keymap();
+        let mut machine = HookMachine::new();
+        for key in [KeyId::KeyE, KeyId::KeyX, KeyId::KeyT, KeyId::KeyP] {
+            let outcome = press(&mut machine, key, false, false, &keymap);
+            assert!(!outcome.swallow);
+            assert_eq!(outcome.action, None);
+            assert!(!release(&mut machine, key, false, false, &keymap).swallow);
+        }
+    }
+
+    #[test]
+    fn phase5_toast_keys_precedence_and_gating() {
+        let keymap = default_keymap();
+        let mut machine = HookMachine::new();
+        enter_command_mode(&mut machine, &keymap, true);
+        let ctx = HookContext {
+            active: true,
+            expanded: true,
+            toast_visible: true,
+            toast_expanded: false,
+            mini_chat_pinned: true,
+            ..HookContext::default()
+        };
+
+        let x = machine.handle(KeyId::KeyX, true, ctx, &keymap);
+        assert_eq!(
+            x.action,
+            Some(CommandAction::DismissToast { message_id: None })
+        );
+        machine.handle(KeyId::KeyX, false, ctx, &keymap);
+
+        // Without a toast, X hides the highlighted channel while expanded.
+        let x_hide = press(&mut machine, KeyId::KeyX, true, true, &keymap);
+        assert_eq!(
+            x_hide.action,
+            Some(CommandAction::HideHighlightedChannel { channel_id: None })
+        );
+        release(&mut machine, KeyId::KeyX, true, true, &keymap);
+
+        let e = machine.handle(KeyId::KeyE, true, ctx, &keymap);
+        assert_eq!(e.action, Some(CommandAction::ExpandToast { message_id: None }));
+        machine.handle(KeyId::KeyE, false, ctx, &keymap);
+
+        let t = machine.handle(KeyId::KeyT, true, ctx, &keymap);
+        assert_eq!(t.action, Some(CommandAction::FocusMiniChatReply));
+        machine.handle(KeyId::KeyT, false, ctx, &keymap);
+
+        let p = machine.handle(KeyId::KeyP, true, ctx, &keymap);
+        assert_eq!(
+            p.action,
+            Some(CommandAction::TogglePinChannel { channel_id: None })
+        );
+        machine.handle(KeyId::KeyP, false, ctx, &keymap);
+
+        // Collapsed with no toast: E/X/T/P are swallowed without actions.
+        let collapsed = HookContext {
+            active: true,
+            expanded: false,
+            toast_visible: false,
+            mini_chat_pinned: false,
+            ..HookContext::default()
+        };
+        for key in [KeyId::KeyE, KeyId::KeyX, KeyId::KeyT, KeyId::KeyP] {
+            let outcome = machine.handle(key, true, collapsed, &keymap);
+            assert!(outcome.swallow);
+            assert_eq!(outcome.action, None);
+            machine.handle(key, false, collapsed, &keymap);
+        }
+    }
+
+    #[test]
+    fn enter_prefers_join_over_toast_expand_and_expands_collapsed_toast() {
+        let keymap = default_keymap();
+        let mut machine = HookMachine::new();
+        enter_command_mode(&mut machine, &keymap, true);
+
+        let expanded_toast_ctx = HookContext {
+            active: true,
+            expanded: true,
+            toast_visible: true,
+            ..HookContext::default()
+        };
+        let join = machine.handle(KeyId::Return, true, expanded_toast_ctx, &keymap);
+        assert_eq!(
+            join.action,
+            Some(CommandAction::SelectHighlightedChannel { channel_id: None })
+        );
+        machine.handle(KeyId::Return, false, expanded_toast_ctx, &keymap);
+
+        let hidden_ctx = HookContext {
+            active: true,
+            expanded: true,
+            hidden_view_open: true,
+            toast_visible: true,
+            ..HookContext::default()
+        };
+        let restore = machine.handle(KeyId::NumpadEnter, true, hidden_ctx, &keymap);
+        assert_eq!(
+            restore.action,
+            Some(CommandAction::RestoreHighlightedChannel { channel_id: None })
+        );
+        machine.handle(KeyId::NumpadEnter, false, hidden_ctx, &keymap);
+
+        // Collapsed + toast visible -> expand toast (Return and numpad Enter).
+        let collapsed_toast_ctx = HookContext {
+            active: true,
+            expanded: false,
+            toast_visible: true,
+            ..HookContext::default()
+        };
+        for key in [KeyId::Return, KeyId::NumpadEnter] {
+            let outcome = machine.handle(key, true, collapsed_toast_ctx, &keymap);
+            assert_eq!(outcome.action, Some(CommandAction::ExpandToast { message_id: None }));
+            machine.handle(key, false, collapsed_toast_ctx, &keymap);
+        }
+    }
+
+    #[test]
+    fn numpad_digits_and_decimal_resolve_through_command_alias() {
+        let keymap = default_keymap();
+        let mut machine = HookMachine::new();
+        enter_command_mode(&mut machine, &keymap, true);
+
+        let slot = press(&mut machine, KeyId::Numpad1, true, true, &keymap);
+        assert_eq!(slot.action, Some(CommandAction::SelectChannel { index: 0 }));
+        release(&mut machine, KeyId::Numpad1, true, true, &keymap);
+
+        let zero = press(&mut machine, KeyId::Numpad0, true, true, &keymap);
+        assert_eq!(zero.action, Some(CommandAction::SelectChannel { index: 9 }));
+        release(&mut machine, KeyId::Numpad0, true, true, &keymap);
+
+        let hide = press(&mut machine, KeyId::NumpadDecimal, true, true, &keymap);
+        assert_eq!(
+            hide.action,
+            Some(CommandAction::HideHighlightedChannel { channel_id: None })
+        );
+        release(&mut machine, KeyId::NumpadDecimal, true, true, &keymap);
+
+        // Numpad Enter joins via the Return alias.
+        let enter = press(&mut machine, KeyId::NumpadEnter, true, true, &keymap);
+        assert_eq!(
+            enter.action,
+            Some(CommandAction::SelectHighlightedChannel { channel_id: None })
+        );
+        release(&mut machine, KeyId::NumpadEnter, true, true, &keymap);
+    }
+
+    #[test]
+    fn text_input_active_swallows_without_actions() {
+        let keymap = default_keymap();
+        let mut machine = HookMachine::new();
+        let ctx = HookContext {
+            active: true,
+            expanded: true,
+            text_input_active: true,
+            ..HookContext::default()
+        };
+        let outcome = machine.handle(KeyId::KeyM, true, ctx, &keymap);
+        assert!(outcome.swallow);
+        assert_eq!(outcome.action, None);
+        assert_eq!(outcome.exit, None);
+    }
+
+    #[test]
     fn ctrl_shift_held_tracking_matches_exact_modifier_mask() {
         let keymap = default_keymap();
         let mut machine = HookMachine::new();
@@ -974,5 +1228,74 @@ mod tests {
         assert!(!outcome.swallow);
         assert!(!outcome.enter);
         assert_eq!(ctrl_shift(), ctrl_shift());
+    }
+
+    #[test]
+    fn page_up_scrolls_only_when_active_and_pinned() {
+        let keymap = default_keymap();
+        let mut machine = HookMachine::new();
+        enter_command_mode(&mut machine, &keymap, false);
+
+        let pinned = HookContext {
+            active: true,
+            mini_chat_pinned: true,
+            ..HookContext::default()
+        };
+        let up = machine.handle(KeyId::PageUp, true, pinned, &keymap);
+        assert!(up.swallow);
+        assert_eq!(up.action, Some(CommandAction::ScrollChatUp));
+        assert!(machine.handle(KeyId::PageUp, false, pinned, &keymap).swallow);
+
+        let down = machine.handle(KeyId::PageDown, true, pinned, &keymap);
+        assert!(down.swallow);
+        assert_eq!(down.action, Some(CommandAction::ScrollChatDown));
+        assert!(machine.handle(KeyId::PageDown, false, pinned, &keymap).swallow);
+
+        let unpinned = HookContext {
+            active: true,
+            mini_chat_pinned: false,
+            ..HookContext::default()
+        };
+        let up_unpinned = machine.handle(KeyId::PageUp, true, unpinned, &keymap);
+        assert!(up_unpinned.swallow);
+        assert_eq!(up_unpinned.action, None);
+        machine.handle(KeyId::PageUp, false, unpinned, &keymap);
+    }
+
+    #[test]
+    fn page_down_swallowed_without_pinned_chat() {
+        let keymap = default_keymap();
+        let mut machine = HookMachine::new();
+        enter_command_mode(&mut machine, &keymap, true);
+        let ctx = HookContext {
+            active: true,
+            expanded: true,
+            mini_chat_pinned: false,
+            ..HookContext::default()
+        };
+        let outcome = machine.handle(KeyId::PageDown, true, ctx, &keymap);
+        assert!(outcome.swallow);
+        assert_eq!(outcome.action, None);
+        assert_eq!(outcome.exit, None);
+        assert!(machine.handle(KeyId::PageDown, false, ctx, &keymap).swallow);
+    }
+
+    #[test]
+    fn page_keys_pass_through_when_inactive() {
+        let keymap = default_keymap();
+        let mut machine = HookMachine::new();
+        let ctx = HookContext {
+            active: false,
+            mini_chat_pinned: true,
+            ..HookContext::default()
+        };
+        let up = machine.handle(KeyId::PageUp, true, ctx, &keymap);
+        assert!(!up.swallow);
+        assert_eq!(up.action, None);
+        let down = machine.handle(KeyId::PageDown, true, ctx, &keymap);
+        assert!(!down.swallow);
+        assert_eq!(down.action, None);
+        assert!(!machine.handle(KeyId::PageUp, false, ctx, &keymap).swallow);
+        assert!(!machine.handle(KeyId::PageDown, false, ctx, &keymap).swallow);
     }
 }

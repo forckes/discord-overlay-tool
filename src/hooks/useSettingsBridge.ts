@@ -1,19 +1,31 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import {
+  getMiniChat,
   getOverlaySnapshot,
   getSettingsState,
   hideGuildChannel,
+  normalizeMiniChatView,
   onGuildChannelsChanged,
+  onMiniChatChanged,
+  onPresenceChanged,
   onSettingsChanged,
   openAccessibilitySettings,
   refreshGuildChannels,
   reorderGuildChannel,
+  requestReauth as requestReauthCommand,
   restoreGuildChannels,
   retryKeyboardHook,
   saveSettings,
+  setPinnedChatChannel,
+  TOAST_TIMEOUT_MAX_MS,
+  TOAST_TIMEOUT_MIN_MS,
   type GuildChannelsChangedPayload,
   type GuildChannelsView,
+  type MiniChatChangedPayload,
+  type MiniChatView,
+  type PresenceChangedPayload,
+  type PresenceState,
   type SettingsChangedPayload,
   type SettingsPatch,
   type SettingsState,
@@ -23,12 +35,16 @@ interface SettingsViewState {
   ready: boolean;
   settings: SettingsState | null;
   channels: GuildChannelsView | null;
+  presence: PresenceState | null;
+  miniChat: MiniChatView | null;
 }
 
 const INITIAL_STATE: SettingsViewState = {
   ready: false,
   settings: null,
   channels: null,
+  presence: null,
+  miniChat: null,
 };
 
 function channelsFromPayload(
@@ -45,11 +61,41 @@ function channelsFromPayload(
   };
 }
 
+/** Tolerates an older backend that omits the Phase 6 settings fields. */
+function normalizeSettingsState(state: SettingsState): SettingsState {
+  return {
+    ...state,
+    hasBotToken: state.hasBotToken ?? false,
+    botTokenSource: state.botTokenSource ?? "none",
+    pinnedChatHeightPreset: state.pinnedChatHeightPreset ?? "standard",
+  };
+}
+
 function applyPatch(state: SettingsState, patch: SettingsPatch): SettingsState {
   return {
     ...state,
     hotkeyMode: patch.hotkeyMode ?? state.hotkeyMode,
     keybinds: patch.keybinds ?? state.keybinds,
+    closeSheetOnAction: patch.closeSheetOnAction ?? state.closeSheetOnAction,
+    notificationsEnabled:
+      patch.notificationsEnabled ?? state.notificationsEnabled,
+    notifyDms: patch.notifyDms ?? state.notifyDms,
+    toastTimeoutMs:
+      patch.toastTimeoutMs !== undefined
+        ? Math.min(
+            TOAST_TIMEOUT_MAX_MS,
+            Math.max(TOAST_TIMEOUT_MIN_MS, patch.toastTimeoutMs),
+          )
+        : state.toastTimeoutMs,
+    presenceOverride: patch.presenceOverride ?? state.presenceOverride,
+    pinnedChatDisplayMode:
+      patch.pinnedChatDisplayMode ?? state.pinnedChatDisplayMode,
+    pinnedChatAutoHideMs:
+      patch.pinnedChatAutoHideMs !== undefined
+        ? Math.min(60_000, Math.max(2_000, patch.pinnedChatAutoHideMs))
+        : state.pinnedChatAutoHideMs,
+    pinnedChatHeightPreset:
+      patch.pinnedChatHeightPreset ?? state.pinnedChatHeightPreset ?? "standard",
   };
 }
 
@@ -63,6 +109,10 @@ export interface SettingsBridgeResult {
   ready: boolean;
   settings: SettingsState | null;
   channels: GuildChannelsView | null;
+  /** Live presence for the Notifications section. */
+  presence: PresenceState | null;
+  /** Pinned mini-chat view (for `lastSendError` / capability display). */
+  miniChat: MiniChatView | null;
   error: string | null;
   clearError: () => void;
   save: (patch: SettingsPatch) => Promise<boolean>;
@@ -74,6 +124,8 @@ export interface SettingsBridgeResult {
     toIndex: number,
   ) => Promise<boolean>;
   refreshChannels: () => Promise<boolean>;
+  setPinnedChannel: (channelId: string | null) => Promise<boolean>;
+  reauth: () => Promise<boolean>;
   retryHook: () => Promise<void>;
   openAccessibility: () => Promise<void>;
 }
@@ -101,7 +153,11 @@ export function useSettingsBridge(): SettingsBridgeResult {
     if (last === null || next.revision > last) {
       lastRevisionRef.current = next.revision;
     }
-    setState((prev) => ({ ...prev, ready: true, settings: next }));
+    setState((prev) => ({
+      ...prev,
+      ready: true,
+      settings: normalizeSettingsState(next),
+    }));
   }, []);
 
   useEffect(() => {
@@ -125,7 +181,11 @@ export function useSettingsBridge(): SettingsBridgeResult {
 
     const handleSettingsChanged = (payload: SettingsChangedPayload) => {
       if (disposed || !acceptEventRevision(payload.revision)) return;
-      setState((prev) => ({ ...prev, ready: true, settings: payload.state }));
+      setState((prev) => ({
+        ...prev,
+        ready: true,
+        settings: normalizeSettingsState(payload.state),
+      }));
     };
 
     const handleGuildChannelsChanged = (
@@ -136,6 +196,16 @@ export function useSettingsBridge(): SettingsBridgeResult {
         ...prev,
         channels: channelsFromPayload(payload),
       }));
+    };
+
+    const handlePresenceChanged = (payload: PresenceChangedPayload) => {
+      if (disposed || !acceptEventRevision(payload.revision)) return;
+      setState((prev) => ({ ...prev, presence: payload.presence }));
+    };
+
+    const handleMiniChatChanged = (payload: MiniChatChangedPayload) => {
+      if (disposed || !acceptEventRevision(payload.revision)) return;
+      setState((prev) => ({ ...prev, miniChat: normalizeMiniChatView(payload.chat) }));
     };
 
     const track = (registration: Promise<UnlistenFn>): Promise<void> =>
@@ -152,6 +222,8 @@ export function useSettingsBridge(): SettingsBridgeResult {
       await Promise.all([
         track(onSettingsChanged(handleSettingsChanged)),
         track(onGuildChannelsChanged(handleGuildChannelsChanged)),
+        track(onPresenceChanged(handlePresenceChanged)),
+        track(onMiniChatChanged(handleMiniChatChanged)),
       ]);
       if (disposed) return;
 
@@ -159,7 +231,11 @@ export function useSettingsBridge(): SettingsBridgeResult {
         const settings = await getSettingsState();
         if (disposed) return;
         if (acceptSnapshotRevision(settings.revision)) {
-          setState((prev) => ({ ...prev, ready: true, settings }));
+          setState((prev) => ({
+            ...prev,
+            ready: true,
+            settings: normalizeSettingsState(settings),
+          }));
         } else {
           setState((prev) => ({ ...prev, ready: true }));
         }
@@ -172,15 +248,39 @@ export function useSettingsBridge(): SettingsBridgeResult {
         if (disposed) return;
         // `get_overlay_snapshot` never touches window state, so it is safe to
         // call from the settings window to read the active guild's channels.
-        const raw: { channels?: GuildChannelsView } = snapshot;
+        const raw: {
+          channels?: GuildChannelsView;
+          presence?: PresenceState;
+          miniChat?: MiniChatView;
+        } = snapshot;
         if (
-          raw.channels !== undefined &&
+          (raw.channels !== undefined ||
+            raw.presence !== undefined ||
+            raw.miniChat !== undefined) &&
           acceptSnapshotRevision(snapshot.revision)
         ) {
-          setState((prev) => ({ ...prev, channels: raw.channels ?? null }));
+          setState((prev) => ({
+            ...prev,
+            channels: raw.channels ?? prev.channels,
+            presence: raw.presence ?? prev.presence,
+            miniChat: raw.miniChat
+              ? normalizeMiniChatView(raw.miniChat)
+              : prev.miniChat,
+          }));
         }
       } catch {
         // Channel manager stays empty when the overlay snapshot is unavailable.
+      }
+
+      try {
+        const chat = await getMiniChat();
+        if (disposed) return;
+        setState((prev) => ({
+          ...prev,
+          miniChat: prev.miniChat ?? normalizeMiniChatView(chat),
+        }));
+      } catch {
+        // Older backend (Phase 4) — the pinned-chat section degrades gracefully.
       }
     };
 
@@ -254,10 +354,27 @@ export function useSettingsBridge(): SettingsBridgeResult {
     [runChannelCommand],
   );
 
+  const setPinnedChannel = useCallback(
+    (channelId: string | null) =>
+      runChannelCommand(() => setPinnedChatChannel(channelId)),
+    [runChannelCommand],
+  );
+
   const refreshChannels = useCallback(async (): Promise<boolean> => {
     setError(null);
     try {
       await refreshGuildChannels();
+      return true;
+    } catch (err) {
+      setError(formatError(err));
+      return false;
+    }
+  }, []);
+
+  const reauth = useCallback(async (): Promise<boolean> => {
+    setError(null);
+    try {
+      await requestReauthCommand();
       return true;
     } catch (err) {
       setError(formatError(err));
@@ -292,6 +409,8 @@ export function useSettingsBridge(): SettingsBridgeResult {
     ready: state.ready,
     settings: state.settings,
     channels: state.channels,
+    presence: state.presence,
+    miniChat: state.miniChat,
     error,
     clearError,
     save,
@@ -299,6 +418,8 @@ export function useSettingsBridge(): SettingsBridgeResult {
     restoreChannels,
     reorderChannel,
     refreshChannels,
+    setPinnedChannel,
+    reauth,
     retryHook,
     openAccessibility,
   };

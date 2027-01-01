@@ -34,6 +34,16 @@ function OverlayApp() {
     hookStatus,
     accessibility,
     progress,
+    lastAction,
+    toast,
+    toastProgress,
+    miniChat,
+    pinnedChatVisible,
+    textInput,
+    textInputWindowFocused,
+    lastSendResult,
+    chatScroll,
+    pinnedChatHeightPreset,
   } = useOverlayBridge();
 
   return (
@@ -45,6 +55,16 @@ function OverlayApp() {
       hookStatus={hookStatus}
       accessibility={accessibility}
       progress={progress}
+      toast={toast}
+      toastProgress={toastProgress}
+      miniChat={miniChat}
+      pinnedChatVisible={pinnedChatVisible}
+      textInput={textInput}
+      textInputWindowFocused={textInputWindowFocused}
+      lastSendResult={lastSendResult}
+      lastAction={lastAction}
+      chatScroll={chatScroll}
+      pinnedChatHeightPreset={pinnedChatHeightPreset}
     />
   );
 }

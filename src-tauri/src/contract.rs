@@ -12,9 +12,38 @@ pub const EVENT_SETTINGS_WINDOW_CHANGED: &str = "settings-window-changed";
 pub const EVENT_OVERLAY_STATUS_CHANGED: &str = "overlay-status-changed";
 pub const EVENT_DISCORD_VOICE_CHANGED: &str = "discord-voice-changed";
 pub const EVENT_HUD_VISIBILITY_CHANGED: &str = "hud-visibility-changed";
+pub const EVENT_MESSAGE_TOAST_CHANGED: &str = "message-toast-changed";
+pub const EVENT_MINI_CHAT_CHANGED: &str = "mini-chat-changed";
+pub const EVENT_PRESENCE_CHANGED: &str = "presence-changed";
+pub const EVENT_MESSAGE_SEND_RESULT: &str = "message-send-result";
+pub const EVENT_TEXT_INPUT_CHANGED: &str = "text-input-changed";
 
 pub const COMMAND_MODE_TIMEOUT_MS: u64 = 10_000;
-pub const CONFIG_SCHEMA_VERSION: u32 = 4;
+pub const CONFIG_SCHEMA_VERSION: u32 = 7;
+
+pub const TOAST_TIMEOUT_DEFAULT_MS: u64 = 7_000;
+pub const TOAST_TIMEOUT_MIN_MS: u64 = 2_000;
+pub const TOAST_TIMEOUT_MAX_MS: u64 = 30_000;
+pub const TOAST_PENDING_CAP: usize = 3;
+pub const TOAST_MAX_CONTENT_CHARS: usize = 2_000;
+pub const MESSAGE_STORE_CAP_PER_CHANNEL: usize = 50;
+pub const MINI_CHAT_VISIBLE_MESSAGES: usize = 4;
+pub const TEXT_INPUT_INACTIVITY_TIMEOUT_MS: u64 = 30_000;
+pub const TEXT_INPUT_HARD_MAX_MS: u64 = 120_000;
+/// 6 avatars, or 5 + `+N` when more speakers are active (fits the 240 px HUD).
+// Mirrored by the frontend contract; Rust sends the full participant list.
+#[allow(dead_code)]
+pub const VOICE_AVATAR_VISIBLE_SLOTS: usize = 6;
+/// Three height budgets for the pinned mini-chat card (`compact`/`standard`/`tall`).
+pub const MINI_CHAT_COMPACT_H: f64 = 112.0;
+pub const MINI_CHAT_STANDARD_H: f64 = 168.0;
+pub const MINI_CHAT_TALL_H: f64 = 216.0;
+/// Pixels scrolled per `ScrollChatUp`/`ScrollChatDown` action (frontend-owned).
+#[allow(dead_code)]
+pub const CHAT_SCROLL_STEP_PX: f64 = 72.0;
+pub const BOT_TOKEN_ENV_VAR: &str = "DISCORD_BOT_TOKEN";
+pub const BOT_TOKEN_MISSING_MESSAGE: &str =
+    "Set DISCORD_BOT_TOKEN in .env or Settings to send messages";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,7 +55,265 @@ pub enum CommandModeExitReason {
     HookDisabled,
     Hide,
     Join,
+    Action,
     Suspended,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PresenceStatus {
+    Online,
+    Idle,
+    Dnd,
+    Invisible,
+    Offline,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PresenceSource {
+    Rpc,
+    Manual,
+    Unknown,
+}
+
+/// `config.json` `presenceOverride`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PresenceOverride {
+    #[default]
+    Auto,
+    Quiet,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PinnedChatDisplayMode {
+    #[default]
+    Always,
+    OnActivity,
+}
+
+/// Pinned mini-chat height budget (`config.json` `pinnedChatHeightPreset`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PinnedChatHeightPreset {
+    Compact,
+    #[default]
+    Standard,
+    Tall,
+}
+
+impl PinnedChatHeightPreset {
+    pub fn height_px(self) -> f64 {
+        match self {
+            Self::Compact => MINI_CHAT_COMPACT_H,
+            Self::Standard => MINI_CHAT_STANDARD_H,
+            Self::Tall => MINI_CHAT_TALL_H,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MediaKind {
+    Image,
+    Gif,
+    Video,
+    File,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SendCapability {
+    Ready,
+    MissingScope,
+    NotConfigured,
+    DiscordDisconnected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SendRoute {
+    Rest,
+    Webhook,
+}
+
+/// Where the bot token used for REST message sending comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BotTokenSource {
+    None,
+    Config,
+    Env,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum MiniChatUnavailable {
+    NotPinned,
+    NotConnected,
+    StreamUnavailable { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaAttachment {
+    pub id: String,
+    pub kind: MediaKind,
+    pub url: String,
+    pub thumbnail_url: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub content_type: Option<String>,
+    pub size_bytes: u64,
+    pub filename: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageBadges {
+    pub has_image: bool,
+    pub has_gif: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub id: String,
+    pub channel_id: String,
+    pub guild_id: Option<String>,
+    pub author_id: String,
+    pub author_name: String,
+    pub author_avatar_url: Option<String>,
+    /// Unix ms, parsed from Discord ISO-8601 `timestamp`.
+    pub timestamp_ms: u64,
+    pub content: String,
+    /// Whitespace-collapsed content, truncated to 140 chars with a trailing '…'.
+    pub single_line: String,
+    pub media: Vec<MediaAttachment>,
+    pub badges: MessageBadges,
+    pub mentions_me: bool,
+    pub is_dm: bool,
+    pub is_own: bool,
+    /// Optimistic local echo awaiting REST/Webhook ack.
+    pub pending: bool,
+    pub failed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageToast {
+    pub message: ChatMessage,
+    pub channel_name: Option<String>,
+    pub guild_name: Option<String>,
+    /// None while expanded (auto-dismiss paused); Some(received + toastTimeoutMs) collapsed.
+    pub expires_at_ms: Option<u64>,
+    pub expanded: bool,
+    pub reply_allowed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresenceState {
+    pub status: PresenceStatus,
+    pub source: PresenceSource,
+    pub notifications_suppressed: bool,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MiniChatView {
+    pub channel_id: Option<String>,
+    pub channel_name: Option<String>,
+    pub guild_name: Option<String>,
+    pub is_dm: bool,
+    /// Oldest → newest, at most 4.
+    pub messages: Vec<ChatMessage>,
+    pub unavailable: Option<MiniChatUnavailable>,
+    pub send_capability: SendCapability,
+    pub send_route: Option<SendRoute>,
+    pub last_send_error: Option<MessageSendError>,
+    /// Direct send-reply hotkey chord (`DirectSendChat`), rendered as the
+    /// pinned-chat header hint next to `T`.
+    pub direct_send_chord: Option<KeyChord>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MessageSendErrorCode {
+    EmptyContent,
+    ContentTooLong,
+    NotConfigured,
+    Offline,
+    MissingScope,
+    Unauthorized,
+    RateLimited,
+    ChannelNotFound,
+    DiscordError,
+    Network,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageSendError {
+    pub code: MessageSendErrorCode,
+    pub message: String,
+    pub http_status: Option<u16>,
+    pub retry_after_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "target", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum TextInputMode {
+    None,
+    ToastReply { channel_id: String, message_id: String },
+    MiniChatReply { channel_id: String },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageToastChanged {
+    pub revision: u64,
+    pub toast: Option<MessageToast>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MiniChatChanged {
+    pub revision: u64,
+    pub chat: MiniChatView,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresenceChanged {
+    pub revision: u64,
+    pub presence: PresenceState,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageSendResultPayload {
+    pub revision: u64,
+    pub channel_id: String,
+    pub nonce: String,
+    pub ok: bool,
+    pub message: Option<ChatMessage>,
+    pub error: Option<MessageSendError>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextInputChanged {
+    pub revision: u64,
+    pub mode: TextInputMode,
+    pub expires_at_ms: Option<u64>,
+    /// True when the OS focus grant succeeded; false means the webview may not
+    /// receive keystrokes.
+    pub window_focused: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -150,10 +437,14 @@ pub enum KeybindAction {
     DirectChannel8,
     DirectChannel9,
     DirectChannel0,
+    DirectSendChat,
+    DirectUnpinChat,
+    DirectChatScrollUp,
+    DirectChatScrollDown,
 }
 
 impl KeybindAction {
-    pub const ALL: [KeybindAction; 18] = [
+    pub const ALL: [KeybindAction; 22] = [
         KeybindAction::OpenCommandSheet,
         KeybindAction::OpenChannelsSheet,
         KeybindAction::ToggleHud,
@@ -172,6 +463,10 @@ impl KeybindAction {
         KeybindAction::DirectChannel8,
         KeybindAction::DirectChannel9,
         KeybindAction::DirectChannel0,
+        KeybindAction::DirectSendChat,
+        KeybindAction::DirectUnpinChat,
+        KeybindAction::DirectChatScrollUp,
+        KeybindAction::DirectChatScrollDown,
     ];
 
     pub fn label(self) -> &'static str {
@@ -194,6 +489,10 @@ impl KeybindAction {
             KeybindAction::DirectChannel8 => "directChannel8",
             KeybindAction::DirectChannel9 => "directChannel9",
             KeybindAction::DirectChannel0 => "directChannel0",
+            KeybindAction::DirectSendChat => "directSendChat",
+            KeybindAction::DirectUnpinChat => "directUnpinChat",
+            KeybindAction::DirectChatScrollUp => "directChatScrollUp",
+            KeybindAction::DirectChatScrollDown => "directChatScrollDown",
         }
     }
 
@@ -239,6 +538,10 @@ pub struct KeybindMap {
     pub direct_channel8: Option<KeyChord>,
     pub direct_channel9: Option<KeyChord>,
     pub direct_channel0: Option<KeyChord>,
+    pub direct_send_chat: Option<KeyChord>,
+    pub direct_unpin_chat: Option<KeyChord>,
+    pub direct_chat_scroll_up: Option<KeyChord>,
+    pub direct_chat_scroll_down: Option<KeyChord>,
 }
 
 impl Default for KeybindMap {
@@ -275,6 +578,10 @@ impl Default for KeybindMap {
             direct_channel8: None,
             direct_channel9: None,
             direct_channel0: None,
+            direct_send_chat: None,
+            direct_unpin_chat: None,
+            direct_chat_scroll_up: None,
+            direct_chat_scroll_down: None,
         }
     }
 }
@@ -300,6 +607,10 @@ impl KeybindMap {
             KeybindAction::DirectChannel8 => self.direct_channel8.as_ref(),
             KeybindAction::DirectChannel9 => self.direct_channel9.as_ref(),
             KeybindAction::DirectChannel0 => self.direct_channel0.as_ref(),
+            KeybindAction::DirectSendChat => self.direct_send_chat.as_ref(),
+            KeybindAction::DirectUnpinChat => self.direct_unpin_chat.as_ref(),
+            KeybindAction::DirectChatScrollUp => self.direct_chat_scroll_up.as_ref(),
+            KeybindAction::DirectChatScrollDown => self.direct_chat_scroll_down.as_ref(),
         }
     }
 
@@ -323,6 +634,10 @@ impl KeybindMap {
             KeybindAction::DirectChannel8 => self.direct_channel8 = chord,
             KeybindAction::DirectChannel9 => self.direct_channel9 = chord,
             KeybindAction::DirectChannel0 => self.direct_channel0 = chord,
+            KeybindAction::DirectSendChat => self.direct_send_chat = chord,
+            KeybindAction::DirectUnpinChat => self.direct_unpin_chat = chord,
+            KeybindAction::DirectChatScrollUp => self.direct_chat_scroll_up = chord,
+            KeybindAction::DirectChatScrollDown => self.direct_chat_scroll_down = chord,
         }
     }
 
@@ -400,6 +715,20 @@ pub enum CommandAction {
     /// Manual refresh chord.
     RefreshGuildChannels,
     MoveOverlay { dx: i32, dy: i32 },
+    /// `E`, or `Enter` with a toast visible and channel list collapsed.
+    ExpandToast { message_id: Option<String> },
+    /// `X` while a toast is visible (takes precedence over HideHighlightedChannel).
+    DismissToast { message_id: Option<String> },
+    /// `T` in Command Mode while a channel is pinned.
+    FocusMiniChatReply,
+    /// `P` in Command Mode while the channel list is expanded.
+    TogglePinChannel { channel_id: Option<String> },
+    /// Direct global unpin hotkey; never resolved as a sheet letter.
+    UnpinChat,
+    /// `PageUp` in Command Mode while a channel is pinned, or a direct bind.
+    ScrollChatUp,
+    /// `PageDown` in Command Mode while a channel is pinned, or a direct bind.
+    ScrollChatDown,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -410,6 +739,16 @@ pub struct CommandModeState {
     pub timeout_ms: u64,
     pub expires_at_ms: Option<u64>,
     pub last_exit_reason: Option<CommandModeExitReason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceParticipantView {
+    pub user_id: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub speaking: bool,
+    pub streaming: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -425,6 +764,16 @@ pub struct OverlaySnapshot {
     pub hud_visible: bool,
     pub hotkey_mode: HotkeyMode,
     pub settings_window_open: bool,
+    pub toast: Option<MessageToast>,
+    pub mini_chat: MiniChatView,
+    pub pinned_chat_height_preset: PinnedChatHeightPreset,
+    pub presence: PresenceState,
+    pub text_input: TextInputMode,
+    pub voice_participants: Vec<VoiceParticipantView>,
+    pub voice_member_count: usize,
+    /// True when a bot token (config or env) or a webhook is configured;
+    /// never carries the token itself.
+    pub has_bot_token: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -515,6 +864,8 @@ pub struct DiscordVoiceState {
     pub muted: bool,
     pub deafened: bool,
     pub channel: Option<DiscordChannel>,
+    pub voice_participants: Vec<VoiceParticipantView>,
+    pub voice_member_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -544,6 +895,20 @@ pub struct SettingsState {
     pub discord_connected: bool,
     pub last_active_guild_id: Option<String>,
     pub guilds: Vec<GuildSettingsSummary>,
+    pub close_sheet_on_action: bool,
+    pub notifications_enabled: bool,
+    pub notify_dms: bool,
+    pub toast_timeout_ms: u64,
+    pub presence_override: PresenceOverride,
+    pub pinned_chat_channel_id: Option<String>,
+    pub pinned_chat_channel_name: Option<String>,
+    pub pinned_chat_display_mode: PinnedChatDisplayMode,
+    pub pinned_chat_auto_hide_sec: u32,
+    pub pinned_chat_height_preset: PinnedChatHeightPreset,
+    pub message_stream_available: bool,
+    pub send_capability: SendCapability,
+    pub has_bot_token: bool,
+    pub bot_token_source: BotTokenSource,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -561,9 +926,20 @@ pub struct SettingsWindowChanged {
     pub focused: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SettingsPatch {
     pub hotkey_mode: Option<HotkeyMode>,
     pub keybinds: Option<KeybindMap>,
+    pub close_sheet_on_action: Option<bool>,
+    pub notifications_enabled: Option<bool>,
+    pub notify_dms: Option<bool>,
+    pub toast_timeout_ms: Option<u64>,
+    pub presence_override: Option<PresenceOverride>,
+    pub pinned_chat_webhook_url: Option<String>,
+    pub pinned_chat_display_mode: Option<PinnedChatDisplayMode>,
+    pub pinned_chat_auto_hide_sec: Option<u32>,
+    pub pinned_chat_height_preset: Option<PinnedChatHeightPreset>,
+    /// Absent = keep · `Some("")` = clear · `Some(non-empty)` = set.
+    pub bot_token: Option<String>,
 }

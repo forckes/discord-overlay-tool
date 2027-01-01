@@ -42,6 +42,21 @@ impl SheetGate {
     }
 }
 
+const CTX_HIDDEN_VIEW_OPEN: u32 = 0b00001;
+const CTX_TOAST_VISIBLE: u32 = 0b00010;
+const CTX_TOAST_EXPANDED: u32 = 0b00100;
+const CTX_MINI_CHAT_PINNED: u32 = 0b01000;
+const CTX_TEXT_INPUT_ACTIVE: u32 = 0b10000;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HookContextFlags {
+    pub hidden_view_open: bool,
+    pub toast_visible: bool,
+    pub toast_expanded: bool,
+    pub mini_chat_pinned: bool,
+    pub text_input_active: bool,
+}
+
 /// Shared state read by the low-level hook callback and the screen-share
 /// synthesizer.
 pub struct HookShared {
@@ -52,6 +67,7 @@ pub struct HookShared {
     /// While true (settings window focused) every key passes through so
     /// keybind recording captures clean keys.
     pub suspended: AtomicBool,
+    context_flags: AtomicU32,
     keymap: RwLock<Arc<Keymap>>,
 }
 
@@ -61,7 +77,39 @@ impl HookShared {
             gate: SheetGate::new(),
             suppress_input: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
+            context_flags: AtomicU32::new(0),
             keymap: RwLock::new(Arc::new(keymap)),
+        }
+    }
+
+    pub fn set_context_flags(&self, flags: HookContextFlags) {
+        let mut value = 0u32;
+        if flags.hidden_view_open {
+            value |= CTX_HIDDEN_VIEW_OPEN;
+        }
+        if flags.toast_visible {
+            value |= CTX_TOAST_VISIBLE;
+        }
+        if flags.toast_expanded {
+            value |= CTX_TOAST_EXPANDED;
+        }
+        if flags.mini_chat_pinned {
+            value |= CTX_MINI_CHAT_PINNED;
+        }
+        if flags.text_input_active {
+            value |= CTX_TEXT_INPUT_ACTIVE;
+        }
+        self.context_flags.store(value, Ordering::SeqCst);
+    }
+
+    pub fn context_flags(&self) -> HookContextFlags {
+        let value = self.context_flags.load(Ordering::SeqCst);
+        HookContextFlags {
+            hidden_view_open: value & CTX_HIDDEN_VIEW_OPEN != 0,
+            toast_visible: value & CTX_TOAST_VISIBLE != 0,
+            toast_expanded: value & CTX_TOAST_EXPANDED != 0,
+            mini_chat_pinned: value & CTX_MINI_CHAT_PINNED != 0,
+            text_input_active: value & CTX_TEXT_INPUT_ACTIVE != 0,
         }
     }
 
@@ -190,11 +238,20 @@ impl KeyProcessor {
 
     fn process_inner(&self, key: KeyId, is_press: bool) -> bool {
         let (active, expanded) = self.shared.gate.load();
+        let flags = self.shared.context_flags();
         let keymap = self.shared.keymap();
         let outcome = self.machine.borrow_mut().handle(
             key,
             is_press,
-            HookContext { active, expanded },
+            HookContext {
+                active,
+                expanded,
+                hidden_view_open: flags.hidden_view_open,
+                toast_visible: flags.toast_visible,
+                toast_expanded: flags.toast_expanded,
+                mini_chat_pinned: flags.mini_chat_pinned,
+                text_input_active: flags.text_input_active,
+            },
             &keymap,
         );
 

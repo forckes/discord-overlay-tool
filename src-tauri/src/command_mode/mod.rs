@@ -13,7 +13,7 @@ use crate::state::AppState;
 
 pub use accessibility::accessibility_status;
 pub use controller::spawn_controller;
-pub use hook::{spawn_hook, HookManager, HookShared, HookSignal};
+pub use hook::{spawn_hook, HookContextFlags, HookManager, HookShared, HookSignal};
 pub use keymap::Keymap;
 pub use runtime::CommandModeRuntime;
 pub use screenshare::trigger_screen_share;

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { HeadphoneOff, Headphones, Loader2, Mic, MicOff, WifiOff } from "lucide-react";
+import { HeadphoneOff, Headphones, Loader2, Mic, MicOff, Users, WifiOff } from "lucide-react";
 import type { DiscordVoiceState } from "../lib/tauri-bridge";
 
 export interface MicroPillProps {
@@ -8,10 +8,15 @@ export interface MicroPillProps {
 
 /**
  * Ultra-compact 240x36 monochrome status pill: live mic/deafen icons plus the
- * current Discord voice channel (or connection state).
+ * current Discord voice channel (or connection state) on the left and the
+ * voice channel participant count on the right.
  */
 export function MicroPill({ discord }: MicroPillProps) {
   const { connection, muted, deafened, channel } = discord;
+  const voiceMemberCount =
+    typeof discord.voiceMemberCount === "number"
+      ? discord.voiceMemberCount
+      : (discord.voiceParticipants?.length ?? 0);
 
   let label: ReactNode;
   if (connection.state === "connected") {
@@ -61,6 +66,16 @@ export function MicroPill({ discord }: MicroPillProps) {
         <Headphones size={14} className="shrink-0 text-zinc-400" aria-hidden="true" />
       )}
       {label}
+      {connection.state === "connected" && channel !== null && (
+        <span
+          className="ml-auto inline-flex shrink-0 items-center gap-1 border-l border-[#27272a] pl-2 text-[10px] tabular-nums text-zinc-300"
+          aria-label={`${voiceMemberCount} voice participants`}
+          title={`${voiceMemberCount} in voice channel`}
+        >
+          <Users size={11} className="text-zinc-500" aria-hidden="true" />
+          {voiceMemberCount}
+        </span>
+      )}
     </div>
   );
 }

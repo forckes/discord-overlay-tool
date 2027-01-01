@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import {
+  emptyMiniChatView,
+  emptyPresenceState,
+  emptyTextInputMode,
+  normalizeDiscordVoiceState,
+  normalizeMiniChatView,
   onChannelSlotsChanged,
   onCommandAction,
   onCommandModeActivity,
@@ -9,7 +14,13 @@ import {
   onDiscordVoiceChanged,
   onGuildChannelsChanged,
   onHudVisibilityChanged,
+  onMessageSendResult,
+  onMessageToastChanged,
+  onMiniChatChanged,
   onOverlayStatusChanged,
+  onPresenceChanged,
+  onSettingsChanged,
+  onTextInputChanged,
   overlayReady,
   type AccessibilityStatus,
   type ChannelOrderMode,
@@ -27,11 +38,25 @@ import {
   type HookStatus,
   type HotkeyMode,
   type HudVisibilityChangedPayload,
+  type MessageSendResultPayload,
+  type MessageToast,
+  type MessageToastChangedPayload,
+  type MiniChatChangedPayload,
+  type MiniChatView,
   type OverlaySnapshot,
   type OverlayStatusPayload,
+  type PresenceChangedPayload,
+  type PresenceState,
+  type PinnedChatDisplayMode,
+  type PinnedChatHeightPreset,
+  type SettingsChangedPayload,
+  type TextInputChangedPayload,
+  type TextInputMode,
+  type VoiceParticipant,
 } from "../lib/tauri-bridge";
 
 const ACTION_TOAST_MS = 1500;
+const SEND_RESULT_TTL_MS = 5000;
 const COUNTDOWN_TICK_MS = 100;
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_VISIBLE_SLOTS = 10;
@@ -53,19 +78,62 @@ const EMPTY_CHANNELS: GuildChannelsView = {
 };
 
 /**
- * Phase 4 snapshots always carry `channels`, `hotkeyMode` and
- * `settingsWindowOpen`. The fields are optional here so the overlay keeps
- * rendering against a Phase 3 backend during the transition release.
+ * Earlier snapshots always carry `channels`, `hotkeyMode` and
+ * `settingsWindowOpen`; Phase 5 adds the toast / mini-chat / presence / text
+ * input fields. Everything newer is optional here so the overlay keeps
+ * rendering against an older backend during the transition release.
  */
 type RawSnapshot = Omit<
   OverlaySnapshot,
-  "channels" | "channelSlots" | "hotkeyMode" | "settingsWindowOpen"
+  | "channels"
+  | "channelSlots"
+  | "hotkeyMode"
+  | "settingsWindowOpen"
+  | "toast"
+  | "miniChat"
+  | "presence"
+  | "textInput"
+  | "hasBotToken"
+  | "pinnedChatVisible"
+  | "pinnedChatDisplayMode"
+  | "pinnedChatAutoHideMs"
+  | "pinnedChatHeightPreset"
 > & {
   channels?: GuildChannelsView;
   channelSlots?: ChannelSlotsState;
   hotkeyMode?: HotkeyMode;
   settingsWindowOpen?: boolean;
+  toast?: MessageToast | null;
+  miniChat?: MiniChatView;
+  presence?: PresenceState;
+  textInput?: TextInputMode;
+  hasBotToken?: boolean;
+  /** Phase 5 snapshot carried the voice roster at the snapshot root. */
+  voiceMemberCount?: number;
+  voiceParticipants?: VoiceParticipant[];
+  pinnedChatVisible?: boolean;
+  pinnedChatDisplayMode?: PinnedChatDisplayMode;
+  pinnedChatAutoHideMs?: number;
+  pinnedChatHeightPreset?: PinnedChatHeightPreset;
 };
+
+export interface ChatScrollRequest {
+  direction: "up" | "down";
+  seq: number;
+}
+
+function chatScrollDirection(action: CommandAction): "up" | "down" | null {
+  switch (action.type) {
+    case "scrollChatUp":
+      return "up";
+    case "scrollChatDown":
+      return "down";
+    default:
+      return null;
+  }
+}
+
+
 
 function channelsFromSlots(slots: ChannelSlotsState): GuildChannelsView {
   const guildName = slots.slots.find((slot) => slot.guildName)?.guildName ?? null;
@@ -117,6 +185,22 @@ interface OverlayView {
   hotkeyMode: HotkeyMode;
   settingsWindowOpen: boolean;
   lastAction: { action: CommandAction; id: number } | null;
+  // Phase 5
+  toast: MessageToast | null;
+  miniChat: MiniChatView;
+  presence: PresenceState;
+  textInput: TextInputMode;
+  textInputExpiresAtMs: number | null;
+  textInputWindowFocused: boolean;
+  pinnedChatVisible: boolean;
+  pinnedChatDisplayMode: PinnedChatDisplayMode;
+  pinnedChatAutoHideMs: number;
+  /** Phase 7 — mini-chat height tier (compact / standard / tall). */
+  pinnedChatHeightPreset: PinnedChatHeightPreset;
+  lastSendResult: { payload: MessageSendResultPayload; id: number } | null;
+  // Phase 6
+  hasBotToken: boolean;
+  chatScroll: ChatScrollRequest | null;
 }
 
 const INITIAL_VIEW: OverlayView = {
@@ -136,6 +220,8 @@ const INITIAL_VIEW: OverlayView = {
     muted: false,
     deafened: false,
     channel: null,
+    voiceMemberCount: 0,
+    voiceParticipants: [],
   },
   channels: EMPTY_CHANNELS,
   channelSlots: EMPTY_CHANNEL_SLOTS,
@@ -143,6 +229,19 @@ const INITIAL_VIEW: OverlayView = {
   hotkeyMode: "command_sheet",
   settingsWindowOpen: false,
   lastAction: null,
+  toast: null,
+  miniChat: emptyMiniChatView(),
+  presence: emptyPresenceState(),
+  textInput: emptyTextInputMode(),
+  textInputExpiresAtMs: null,
+  textInputWindowFocused: false,
+  pinnedChatVisible: true,
+  pinnedChatDisplayMode: "always",
+  pinnedChatAutoHideMs: 10_000,
+  pinnedChatHeightPreset: "standard",
+  lastSendResult: null,
+  hasBotToken: false,
+  chatScroll: null,
 };
 
 export interface OverlayBridgeResult {
@@ -160,6 +259,26 @@ export interface OverlayBridgeResult {
   lastAction: CommandAction | null;
   remainingMs: number;
   progress: number;
+  // Phase 5
+  toast: MessageToast | null;
+  /** 1 → 0 over the collapsed toast's auto-dismiss window; 0 when expanded. */
+  toastProgress: number;
+  toastRemainingMs: number;
+  miniChat: MiniChatView;
+  presence: PresenceState;
+  textInput: TextInputMode;
+  textInputWindowFocused: boolean;
+  textInputExpiresAtMs: number | null;
+  pinnedChatVisible: boolean;
+  pinnedChatDisplayMode: PinnedChatDisplayMode;
+  pinnedChatAutoHideMs: number;
+  /** Mini-chat height tier rendered by `PinnedChatCard`. */
+  pinnedChatHeightPreset: PinnedChatHeightPreset;
+  lastSendResult: MessageSendResultPayload | null;
+  /** Phase 6 — bot token presence flag (never the token value). */
+  hasBotToken: boolean;
+  /** Latest chat scroll request from Command Mode keys or direct hotkeys. */
+  chatScroll: ChatScrollRequest | null;
 }
 
 /**
@@ -176,11 +295,45 @@ export function useOverlayBridge(): OverlayBridgeResult {
   // True until a Phase 4 channel payload arrives; legacy `channel-slots-changed`
   // events keep populating the view only while this holds.
   const legacyChannelsRef = useRef(true);
+  // Window start for the collapsed toast's auto-dismiss progress bar. The Rust
+  // payload only carries the absolute deadline; we anchor the total duration at
+  // the moment the toast (or its refreshed deadline) reaches the webview.
+  const toastAnchorRef = useRef<{ key: string; startMs: number } | null>(null);
+  const visibilityOptionsRef = useRef({
+    mode: INITIAL_VIEW.pinnedChatDisplayMode,
+    timeoutMs: INITIAL_VIEW.pinnedChatAutoHideMs,
+  });
+  visibilityOptionsRef.current = {
+    mode: view.pinnedChatDisplayMode,
+    timeoutMs: view.pinnedChatAutoHideMs,
+  };
+  const currentTextInputRef = useRef<TextInputMode>(view.textInput);
+  currentTextInputRef.current = view.textInput;
 
   useEffect(() => {
     let disposed = false;
     let unlisteners: UnlistenFn[] = [];
     let actionSeq = 0;
+    let sendResultSeq = 0;
+    let pinnedHideTimer: number | null = null;
+
+    const clearPinnedHideTimer = () => {
+      if (pinnedHideTimer !== null) {
+        window.clearTimeout(pinnedHideTimer);
+        pinnedHideTimer = null;
+      }
+    };
+
+    const schedulePinnedHide = () => {
+      clearPinnedHideTimer();
+      const { mode, timeoutMs } = visibilityOptionsRef.current;
+      if (mode !== "on_activity") return;
+      pinnedHideTimer = window.setTimeout(() => {
+        pinnedHideTimer = null;
+        if (currentTextInputRef.current.target === "miniChatReply") return;
+        setView((prev) => ({ ...prev, pinnedChatVisible: false }));
+      }, Math.min(60_000, Math.max(2_000, timeoutMs)));
+    };
 
     // Every event payload carries a monotonic revision; drop anything stale.
     const acceptRevision = (revision: number): boolean => {
@@ -197,6 +350,8 @@ export function useOverlayBridge(): OverlayBridgeResult {
         commandMode: {
           active: payload.active,
           // `channelsExpanded` is authoritative: false on every exit path.
+          // `reason: "join"` only closes the drawer because `active === false`;
+          // with closeSheetOnAction off the sheet stays open.
           channelsExpanded: payload.channelsExpanded,
           timeoutMs: payload.timeoutMs,
           expiresAtMs: payload.expiresAtMs,
@@ -261,7 +416,25 @@ export function useOverlayBridge(): OverlayBridgeResult {
       if (disposed || !acceptRevision(payload.revision)) return;
       actionSeq += 1;
       const entry = { action: payload.action, id: actionSeq };
-      setView((prev) => ({ ...prev, lastAction: entry }));
+      const scrollDirection = chatScrollDirection(payload.action);
+      const chatScroll: ChatScrollRequest | null = scrollDirection
+        ? { direction: scrollDirection, seq: actionSeq }
+        : null;
+      if (payload.action.type === "focusMiniChatReply") {
+        setView((prev) => ({
+          ...prev,
+          lastAction: entry,
+          pinnedChatVisible: true,
+          ...(chatScroll ? { chatScroll } : {}),
+        }));
+        schedulePinnedHide();
+      } else {
+        setView((prev) => ({
+          ...prev,
+          lastAction: entry,
+          ...(chatScroll ? { chatScroll } : {}),
+        }));
+      }
     };
 
     const handleOverlayStatus = (payload: OverlayStatusPayload) => {
@@ -275,12 +448,90 @@ export function useOverlayBridge(): OverlayBridgeResult {
 
     const handleDiscordVoiceChanged = (payload: DiscordVoiceState) => {
       if (disposed || !acceptRevision(payload.revision)) return;
-      setView((prev) => ({ ...prev, discord: payload }));
+      const discord = normalizeDiscordVoiceState(payload);
+      setView((prev) => ({ ...prev, discord }));
     };
 
     const handleHudVisibilityChanged = (payload: HudVisibilityChangedPayload) => {
       if (disposed || !acceptRevision(payload.revision)) return;
       setView((prev) => ({ ...prev, hudVisible: payload.visible }));
+    };
+
+    // --- Phase 5 handlers ---------------------------------------------------
+
+    const handleMessageToastChanged = (payload: MessageToastChangedPayload) => {
+      if (disposed || !acceptRevision(payload.revision)) return;
+      setView((prev) => ({ ...prev, toast: payload.toast }));
+    };
+
+    const handleMiniChatChanged = (payload: MiniChatChangedPayload) => {
+      if (disposed || !acceptRevision(payload.revision)) return;
+      const explicitVisibility = payload.pinnedChatVisible;
+      const chat = normalizeMiniChatView(payload.chat);
+      setView((prev) => ({
+        ...prev,
+        miniChat: chat,
+        pinnedChatVisible:
+          explicitVisibility ??
+          (visibilityOptionsRef.current.mode === "on_activity"
+            ? true
+            : prev.pinnedChatVisible),
+      }));
+      if (explicitVisibility === false) clearPinnedHideTimer();
+      else if (
+        explicitVisibility === true ||
+        visibilityOptionsRef.current.mode === "on_activity"
+      ) {
+        schedulePinnedHide();
+      }
+    };
+
+    const handlePresenceChanged = (payload: PresenceChangedPayload) => {
+      if (disposed || !acceptRevision(payload.revision)) return;
+      setView((prev) => ({ ...prev, presence: payload.presence }));
+    };
+
+    const handleSettingsChanged = (payload: SettingsChangedPayload) => {
+      if (disposed || !acceptRevision(payload.revision)) return;
+      const mode = payload.state.pinnedChatDisplayMode ?? "always";
+      const timeoutMs = payload.state.pinnedChatAutoHideMs ?? 10_000;
+      visibilityOptionsRef.current = { mode, timeoutMs };
+      const heightPreset = payload.state.pinnedChatHeightPreset ?? "standard";
+      setView((prev) => ({
+        ...prev,
+        pinnedChatDisplayMode: mode,
+        pinnedChatAutoHideMs: timeoutMs,
+        pinnedChatHeightPreset: heightPreset,
+        pinnedChatVisible:
+          mode === "always" ? true : prev.pinnedChatVisible,
+        hasBotToken: payload.state.hasBotToken ?? prev.hasBotToken,
+      }));
+      if (mode === "always") clearPinnedHideTimer();
+      else schedulePinnedHide();
+    };
+
+    const handleMessageSendResult = (payload: MessageSendResultPayload) => {
+      if (disposed || !acceptRevision(payload.revision)) return;
+      sendResultSeq += 1;
+      const entry = { payload, id: sendResultSeq };
+      setView((prev) => ({ ...prev, lastSendResult: entry }));
+    };
+
+    const handleTextInputChanged = (payload: TextInputChangedPayload) => {
+      if (disposed || !acceptRevision(payload.revision)) return;
+      const miniChatInput = payload.mode.target === "miniChatReply";
+      setView((prev) => ({
+        ...prev,
+        textInput: payload.mode,
+        textInputExpiresAtMs: payload.expiresAtMs,
+        textInputWindowFocused: payload.windowFocused,
+        pinnedChatVisible: miniChatInput ? true : prev.pinnedChatVisible,
+      }));
+      if (miniChatInput) {
+        clearPinnedHideTimer();
+      } else if (visibilityOptionsRef.current.mode === "on_activity") {
+        schedulePinnedHide();
+      }
     };
 
     const track = (registration: Promise<UnlistenFn>): Promise<void> =>
@@ -305,6 +556,12 @@ export function useOverlayBridge(): OverlayBridgeResult {
         track(onOverlayStatusChanged(handleOverlayStatus)),
         track(onDiscordVoiceChanged(handleDiscordVoiceChanged)),
         track(onHudVisibilityChanged(handleHudVisibilityChanged)),
+        track(onMessageToastChanged(handleMessageToastChanged)),
+        track(onMiniChatChanged(handleMiniChatChanged)),
+        track(onPresenceChanged(handlePresenceChanged)),
+        track(onSettingsChanged(handleSettingsChanged)),
+        track(onMessageSendResult(handleMessageSendResult)),
+        track(onTextInputChanged(handleTextInputChanged)),
       ]);
       if (disposed) return;
 
@@ -327,6 +584,13 @@ export function useOverlayBridge(): OverlayBridgeResult {
         if (raw.channels !== undefined) legacyChannelsRef.current = false;
         const channelSlots =
           raw.channelSlots ?? slotsFromChannels(channels, "auto");
+        const discord = normalizeDiscordVoiceState(snapshot.discord, {
+          voiceMemberCount: raw.voiceMemberCount,
+          voiceParticipants: raw.voiceParticipants,
+        });
+        const miniChat = raw.miniChat
+          ? normalizeMiniChatView(raw.miniChat)
+          : emptyMiniChatView();
 
         setView((prev) => ({
           ...prev,
@@ -334,13 +598,38 @@ export function useOverlayBridge(): OverlayBridgeResult {
           commandMode: snapshot.commandMode,
           hookStatus: snapshot.hookStatus,
           accessibility: snapshot.accessibility,
-          discord: snapshot.discord,
+          discord,
           channels,
           channelSlots,
           hudVisible: snapshot.hudVisible,
           hotkeyMode: raw.hotkeyMode ?? "command_sheet",
           settingsWindowOpen: raw.settingsWindowOpen ?? false,
+          toast: raw.toast ?? null,
+          miniChat,
+          presence: raw.presence ?? emptyPresenceState(),
+          textInput: raw.textInput ?? emptyTextInputMode(),
+          textInputExpiresAtMs: null,
+          textInputWindowFocused: false,
+          hasBotToken: raw.hasBotToken ?? false,
+          pinnedChatVisible: raw.pinnedChatVisible ?? true,
+          pinnedChatDisplayMode:
+            raw.pinnedChatDisplayMode ?? prev.pinnedChatDisplayMode,
+          pinnedChatAutoHideMs:
+            raw.pinnedChatAutoHideMs ?? prev.pinnedChatAutoHideMs,
+          pinnedChatHeightPreset:
+            raw.pinnedChatHeightPreset ?? prev.pinnedChatHeightPreset,
         }));
+        visibilityOptionsRef.current = {
+          mode: raw.pinnedChatDisplayMode ?? visibilityOptionsRef.current.mode,
+          timeoutMs:
+            raw.pinnedChatAutoHideMs ?? visibilityOptionsRef.current.timeoutMs,
+        };
+        if (
+          (raw.pinnedChatDisplayMode ?? visibilityOptionsRef.current.mode) ===
+          "on_activity"
+        ) {
+          schedulePinnedHide();
+        }
       } catch {
         // Backend not available (e.g. `npm run dev` in a browser): stay idle.
       }
@@ -350,12 +639,13 @@ export function useOverlayBridge(): OverlayBridgeResult {
 
     return () => {
       disposed = true;
+      clearPinnedHideTimer();
       for (const unlisten of unlisteners) unlisten();
       unlisteners = [];
     };
   }, []);
 
-  // Clear the transient "last action" toast after ~1.5 s.
+  // Clear the transient "last action" chip after ~1.5 s.
   useEffect(() => {
     const current = view.lastAction;
     if (!current) return;
@@ -365,21 +655,67 @@ export function useOverlayBridge(): OverlayBridgeResult {
     return () => window.clearTimeout(timer);
   }, [view.lastAction]);
 
-  // Drive the countdown while Command Mode is active. Rust remains authoritative
-  // for the exit itself; this only renders remaining time.
+  // Clear the transient send-result error after a few seconds.
+  useEffect(() => {
+    const current = view.lastSendResult;
+    if (!current) return;
+    const timer = window.setTimeout(() => {
+      setView((prev) =>
+        prev.lastSendResult === current ? { ...prev, lastSendResult: null } : prev,
+      );
+    }, SEND_RESULT_TTL_MS);
+    return () => window.clearTimeout(timer);
+  }, [view.lastSendResult]);
+
+  // Drive the countdown while Command Mode is active, or while a collapsed
+  // toast's auto-dismiss deadline is ticking. Rust remains authoritative for
+  // both expiries; this only renders remaining time.
   const { active, expiresAtMs, timeoutMs } = view.commandMode;
+  const toastExpiresAtMs = view.toast?.expiresAtMs ?? null;
 
   useEffect(() => {
-    if (!active) return;
+    if (!active && toastExpiresAtMs === null) return;
     setNow(Date.now());
     const interval = window.setInterval(() => setNow(Date.now()), COUNTDOWN_TICK_MS);
     return () => window.clearInterval(interval);
-  }, [active, expiresAtMs]);
+  }, [active, expiresAtMs, toastExpiresAtMs]);
 
-  const currentMs = active ? Math.max(now, Date.now()) : now;
-  const remainingMs = active && expiresAtMs !== null ? Math.max(0, expiresAtMs - currentMs) : 0;
+  const toastKey =
+    view.toast && view.toast.expiresAtMs !== null
+      ? `${view.toast.message.id}:${view.toast.expiresAtMs}`
+      : null;
+
+  useEffect(() => {
+    if (toastKey === null) {
+      toastAnchorRef.current = null;
+      return;
+    }
+    if (toastAnchorRef.current?.key !== toastKey) {
+      toastAnchorRef.current = { key: toastKey, startMs: Date.now() };
+    }
+  }, [toastKey]);
+
+  const currentMs = active || toastExpiresAtMs !== null
+    ? Math.max(now, Date.now())
+    : now;
+  const remainingMs =
+    active && expiresAtMs !== null ? Math.max(0, expiresAtMs - currentMs) : 0;
   const progress =
     active && timeoutMs > 0 ? Math.min(1, Math.max(0, remainingMs / timeoutMs)) : 0;
+
+  const toast = view.toast;
+  let toastRemainingMs = 0;
+  let toastProgress = 0;
+  if (toast && toast.expiresAtMs !== null) {
+    const deadline = toast.expiresAtMs;
+    toastRemainingMs = Math.max(0, deadline - currentMs);
+    const anchor =
+      toastAnchorRef.current?.key === toastKey
+        ? toastAnchorRef.current.startMs
+        : Math.min(Date.now(), deadline);
+    const total = Math.max(1, deadline - anchor);
+    toastProgress = Math.min(1, Math.max(0, (deadline - currentMs) / total));
+  }
 
   return {
     ready: view.ready,
@@ -395,5 +731,23 @@ export function useOverlayBridge(): OverlayBridgeResult {
     lastAction: view.lastAction?.action ?? null,
     remainingMs,
     progress,
+    toast,
+    toastProgress,
+    toastRemainingMs,
+    miniChat: view.miniChat,
+    presence: view.presence,
+    textInput: view.textInput,
+    textInputWindowFocused: view.textInputWindowFocused,
+    textInputExpiresAtMs: view.textInputExpiresAtMs,
+    pinnedChatVisible:
+      view.pinnedChatDisplayMode === "always" ||
+      view.pinnedChatVisible ||
+      view.textInput.target === "miniChatReply",
+    pinnedChatDisplayMode: view.pinnedChatDisplayMode,
+    pinnedChatAutoHideMs: view.pinnedChatAutoHideMs,
+    pinnedChatHeightPreset: view.pinnedChatHeightPreset,
+    lastSendResult: view.lastSendResult?.payload ?? null,
+    hasBotToken: view.hasBotToken,
+    chatScroll: view.chatScroll,
   };
 }

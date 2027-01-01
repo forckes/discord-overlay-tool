@@ -131,3 +131,58 @@ pub fn refresh_guild_channels(state: State<'_, Arc<AppState>>) -> Result<(), Str
     state.refresh_visible_member_counts();
     Ok(())
 }
+
+// ---- Phase 5 message and text-input commands --------------------------
+
+#[tauri::command]
+pub fn get_mini_chat(state: State<'_, Arc<AppState>>) -> crate::contract::MiniChatView {
+    state.mini_chat_view()
+}
+
+#[tauri::command]
+pub fn dismiss_toast(
+    state: State<'_, Arc<AppState>>,
+    message_id: Option<String>,
+) -> Result<(), String> {
+    state.dismiss_toast(message_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn send_chat_message(
+    state: State<'_, Arc<AppState>>,
+    channel_id: Option<String>,
+    content: String,
+    reply_to: Option<String>,
+) -> Result<(), String> {
+    state.send_chat_message(channel_id, content, reply_to)
+}
+
+#[tauri::command]
+pub fn end_text_input(
+    state: State<'_, Arc<AppState>>,
+    cancel: bool,
+) -> Result<(), String> {
+    state.end_text_input(cancel);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn note_text_input_activity(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.note_text_input_activity();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_pinned_chat_channel(
+    state: State<'_, Arc<AppState>>,
+    channel_id: Option<String>,
+) -> Result<SettingsState, String> {
+    state.set_pinned_chat_channel(channel_id)
+}
+
+#[tauri::command]
+pub fn request_reauth(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.request_reauth();
+    Ok(())
+}

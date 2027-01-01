@@ -107,7 +107,14 @@ pub fn run() {
             commands::hide_guild_channel,
             commands::restore_guild_channels,
             commands::reorder_guild_channel,
-            commands::refresh_guild_channels
+            commands::refresh_guild_channels,
+            commands::get_mini_chat,
+            commands::dismiss_toast,
+            commands::send_chat_message,
+            commands::end_text_input,
+            commands::note_text_input_activity,
+            commands::set_pinned_chat_channel,
+            commands::request_reauth
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

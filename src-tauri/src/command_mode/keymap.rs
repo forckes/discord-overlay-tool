@@ -18,6 +18,21 @@ pub enum KeyId {
     Space,
     Return,
     NumpadEnter,
+    Numpad0,
+    Numpad1,
+    Numpad2,
+    Numpad3,
+    Numpad4,
+    Numpad5,
+    Numpad6,
+    Numpad7,
+    Numpad8,
+    Numpad9,
+    NumpadAdd,
+    NumpadSubtract,
+    NumpadMultiply,
+    NumpadDivide,
+    NumpadDecimal,
     Escape,
     Tab,
     Backspace,
@@ -27,6 +42,8 @@ pub enum KeyId {
     Down,
     Left,
     Right,
+    PageUp,
+    PageDown,
     Digit0,
     Digit1,
     Digit2,
@@ -85,6 +102,21 @@ impl KeyId {
             KeyId::Space => "Space",
             KeyId::Return => "Return",
             KeyId::NumpadEnter => "NumpadEnter",
+            KeyId::Numpad0 => "Numpad0",
+            KeyId::Numpad1 => "Numpad1",
+            KeyId::Numpad2 => "Numpad2",
+            KeyId::Numpad3 => "Numpad3",
+            KeyId::Numpad4 => "Numpad4",
+            KeyId::Numpad5 => "Numpad5",
+            KeyId::Numpad6 => "Numpad6",
+            KeyId::Numpad7 => "Numpad7",
+            KeyId::Numpad8 => "Numpad8",
+            KeyId::Numpad9 => "Numpad9",
+            KeyId::NumpadAdd => "NumpadAdd",
+            KeyId::NumpadSubtract => "NumpadSubtract",
+            KeyId::NumpadMultiply => "NumpadMultiply",
+            KeyId::NumpadDivide => "NumpadDivide",
+            KeyId::NumpadDecimal => "NumpadDecimal",
             KeyId::Escape => "Escape",
             KeyId::Tab => "Tab",
             KeyId::Backspace => "Backspace",
@@ -94,6 +126,8 @@ impl KeyId {
             KeyId::Down => "Down",
             KeyId::Left => "Left",
             KeyId::Right => "Right",
+            KeyId::PageUp => "PageUp",
+            KeyId::PageDown => "PageDown",
             KeyId::Digit0 => "Digit0",
             KeyId::Digit1 => "Digit1",
             KeyId::Digit2 => "Digit2",
@@ -151,6 +185,21 @@ impl KeyId {
             "Space" => KeyId::Space,
             "Return" => KeyId::Return,
             "NumpadEnter" => KeyId::NumpadEnter,
+            "Numpad0" => KeyId::Numpad0,
+            "Numpad1" => KeyId::Numpad1,
+            "Numpad2" => KeyId::Numpad2,
+            "Numpad3" => KeyId::Numpad3,
+            "Numpad4" => KeyId::Numpad4,
+            "Numpad5" => KeyId::Numpad5,
+            "Numpad6" => KeyId::Numpad6,
+            "Numpad7" => KeyId::Numpad7,
+            "Numpad8" => KeyId::Numpad8,
+            "Numpad9" => KeyId::Numpad9,
+            "NumpadAdd" => KeyId::NumpadAdd,
+            "NumpadSubtract" => KeyId::NumpadSubtract,
+            "NumpadMultiply" => KeyId::NumpadMultiply,
+            "NumpadDivide" => KeyId::NumpadDivide,
+            "NumpadDecimal" => KeyId::NumpadDecimal,
             "Escape" => KeyId::Escape,
             "Tab" => KeyId::Tab,
             "Backspace" => KeyId::Backspace,
@@ -160,6 +209,8 @@ impl KeyId {
             "Down" => KeyId::Down,
             "Left" => KeyId::Left,
             "Right" => KeyId::Right,
+            "PageUp" => KeyId::PageUp,
+            "PageDown" => KeyId::PageDown,
             "Digit0" => KeyId::Digit0,
             "Digit1" => KeyId::Digit1,
             "Digit2" => KeyId::Digit2,
@@ -212,6 +263,26 @@ impl KeyId {
         })
     }
 
+    /// Numpad keys behave like their main-row equivalents only inside Command
+    /// Mode; direct keybind chords always match the physical key exactly.
+    pub fn command_alias(self) -> KeyId {
+        match self {
+            KeyId::Numpad0 => KeyId::Digit0,
+            KeyId::Numpad1 => KeyId::Digit1,
+            KeyId::Numpad2 => KeyId::Digit2,
+            KeyId::Numpad3 => KeyId::Digit3,
+            KeyId::Numpad4 => KeyId::Digit4,
+            KeyId::Numpad5 => KeyId::Digit5,
+            KeyId::Numpad6 => KeyId::Digit6,
+            KeyId::Numpad7 => KeyId::Digit7,
+            KeyId::Numpad8 => KeyId::Digit8,
+            KeyId::Numpad9 => KeyId::Digit9,
+            KeyId::NumpadEnter => KeyId::Return,
+            KeyId::NumpadDecimal => KeyId::Delete,
+            other => other,
+        }
+    }
+
     /// Maps a modifier key to its modifier-mask bit, if it is one.
     pub fn modifier_bit(self) -> Option<u8> {
         match self {
@@ -249,6 +320,8 @@ impl KeyId {
             Key::DownArrow => KeyId::Down,
             Key::LeftArrow => KeyId::Left,
             Key::RightArrow => KeyId::Right,
+            Key::PageUp => KeyId::PageUp,
+            Key::PageDown => KeyId::PageDown,
             Key::Num0 => KeyId::Digit0,
             Key::Num1 => KeyId::Digit1,
             Key::Num2 => KeyId::Digit2,
@@ -297,16 +370,21 @@ impl KeyId {
             Key::F10 => KeyId::F10,
             Key::F11 => KeyId::F11,
             Key::F12 => KeyId::F12,
-            Key::Kp0 => KeyId::Digit0,
-            Key::Kp1 => KeyId::Digit1,
-            Key::Kp2 => KeyId::Digit2,
-            Key::Kp3 => KeyId::Digit3,
-            Key::Kp4 => KeyId::Digit4,
-            Key::Kp5 => KeyId::Digit5,
-            Key::Kp6 => KeyId::Digit6,
-            Key::Kp7 => KeyId::Digit7,
-            Key::Kp8 => KeyId::Digit8,
-            Key::Kp9 => KeyId::Digit9,
+            Key::Kp0 => KeyId::Numpad0,
+            Key::Kp1 => KeyId::Numpad1,
+            Key::Kp2 => KeyId::Numpad2,
+            Key::Kp3 => KeyId::Numpad3,
+            Key::Kp4 => KeyId::Numpad4,
+            Key::Kp5 => KeyId::Numpad5,
+            Key::Kp6 => KeyId::Numpad6,
+            Key::Kp7 => KeyId::Numpad7,
+            Key::Kp8 => KeyId::Numpad8,
+            Key::Kp9 => KeyId::Numpad9,
+            Key::KpMultiply => KeyId::NumpadMultiply,
+            Key::KpPlus => KeyId::NumpadAdd,
+            Key::KpMinus => KeyId::NumpadSubtract,
+            Key::KpDelete => KeyId::NumpadDecimal,
+            Key::KpDivide => KeyId::NumpadDivide,
             Key::Unknown(code) => KeyId::Unknown(code as u32),
             _ => KeyId::Unknown(0),
         }
@@ -341,6 +419,20 @@ impl KeyId {
             0x26 => KeyId::Up,
             0x27 => KeyId::Right,
             0x28 => KeyId::Down,
+            0x21 => {
+                if extended {
+                    KeyId::PageUp
+                } else {
+                    KeyId::Numpad9
+                }
+            }
+            0x22 => {
+                if extended {
+                    KeyId::PageDown
+                } else {
+                    KeyId::Numpad3
+                }
+            }
             0x30 => KeyId::Digit0,
             0x31 => KeyId::Digit1,
             0x32 => KeyId::Digit2,
@@ -377,16 +469,21 @@ impl KeyId {
             0x58 => KeyId::KeyX,
             0x59 => KeyId::KeyY,
             0x5A => KeyId::KeyZ,
-            0x60 => KeyId::Digit0,
-            0x61 => KeyId::Digit1,
-            0x62 => KeyId::Digit2,
-            0x63 => KeyId::Digit3,
-            0x64 => KeyId::Digit4,
-            0x65 => KeyId::Digit5,
-            0x66 => KeyId::Digit6,
-            0x67 => KeyId::Digit7,
-            0x68 => KeyId::Digit8,
-            0x69 => KeyId::Digit9,
+            0x60 => KeyId::Numpad0,
+            0x61 => KeyId::Numpad1,
+            0x62 => KeyId::Numpad2,
+            0x63 => KeyId::Numpad3,
+            0x64 => KeyId::Numpad4,
+            0x65 => KeyId::Numpad5,
+            0x66 => KeyId::Numpad6,
+            0x67 => KeyId::Numpad7,
+            0x68 => KeyId::Numpad8,
+            0x69 => KeyId::Numpad9,
+            0x6A => KeyId::NumpadMultiply,
+            0x6B => KeyId::NumpadAdd,
+            0x6C => KeyId::NumpadSubtract,
+            0x6E => KeyId::NumpadDecimal,
+            0x6F => KeyId::NumpadDivide,
             0x70 => KeyId::F1,
             0x71 => KeyId::F2,
             0x72 => KeyId::F3,
@@ -508,6 +605,18 @@ fn intent_for(action: KeybindAction) -> HotkeyIntent {
         KeybindAction::DirectChannel0 => {
             HotkeyIntent::Direct(CommandAction::SelectChannel { index: 9 })
         }
+        KeybindAction::DirectSendChat => {
+            HotkeyIntent::Direct(CommandAction::FocusMiniChatReply)
+        }
+        KeybindAction::DirectUnpinChat => {
+            HotkeyIntent::Direct(CommandAction::UnpinChat)
+        }
+        KeybindAction::DirectChatScrollUp => {
+            HotkeyIntent::Direct(CommandAction::ScrollChatUp)
+        }
+        KeybindAction::DirectChatScrollDown => {
+            HotkeyIntent::Direct(CommandAction::ScrollChatDown)
+        }
     }
 }
 
@@ -601,6 +710,21 @@ mod tests {
             "Space",
             "Return",
             "NumpadEnter",
+            "Numpad0",
+            "Numpad1",
+            "Numpad2",
+            "Numpad3",
+            "Numpad4",
+            "Numpad5",
+            "Numpad6",
+            "Numpad7",
+            "Numpad8",
+            "Numpad9",
+            "NumpadAdd",
+            "NumpadSubtract",
+            "NumpadMultiply",
+            "NumpadDivide",
+            "NumpadDecimal",
             "Escape",
             "Tab",
             "Backspace",
@@ -610,6 +734,8 @@ mod tests {
             "Down",
             "Left",
             "Right",
+            "PageUp",
+            "PageDown",
             "Digit1",
             "KeyC",
             "KeyZ",
@@ -636,6 +762,63 @@ mod tests {
         assert_eq!(KeyId::from_vk(0xBC, false), KeyId::Comma);
         assert_eq!(KeyId::from_vk(0x79, false), KeyId::F10);
         assert_eq!(KeyId::from_vk(0x7F, false), KeyId::Unknown(0x7F));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn numpad_vk_and_rdev_mapping() {
+        for digit in 0..=9u32 {
+            let expected = match digit {
+                0 => KeyId::Numpad0,
+                1 => KeyId::Numpad1,
+                2 => KeyId::Numpad2,
+                3 => KeyId::Numpad3,
+                4 => KeyId::Numpad4,
+                5 => KeyId::Numpad5,
+                6 => KeyId::Numpad6,
+                7 => KeyId::Numpad7,
+                8 => KeyId::Numpad8,
+                _ => KeyId::Numpad9,
+            };
+            assert_eq!(KeyId::from_vk(0x60 + digit, false), expected);
+        }
+        assert_eq!(KeyId::from_vk(0x6A, false), KeyId::NumpadMultiply);
+        assert_eq!(KeyId::from_vk(0x6B, false), KeyId::NumpadAdd);
+        assert_eq!(KeyId::from_vk(0x6C, false), KeyId::NumpadSubtract);
+        assert_eq!(KeyId::from_vk(0x6E, false), KeyId::NumpadDecimal);
+        assert_eq!(KeyId::from_vk(0x6F, false), KeyId::NumpadDivide);
+        // Main-row digits stay Digit0..9.
+        assert_eq!(KeyId::from_vk(0x30, false), KeyId::Digit0);
+        assert_eq!(KeyId::from_vk(0x39, false), KeyId::Digit9);
+    }
+
+    #[test]
+    fn command_alias_maps_numpad_to_command_keys() {
+        for digit in 0..=9u8 {
+            let numpad = KeyId::from_token(&format!("Numpad{digit}")).unwrap();
+            let digit_key = KeyId::from_token(&format!("Digit{digit}")).unwrap();
+            assert_eq!(numpad.command_alias(), digit_key);
+        }
+        assert_eq!(KeyId::NumpadEnter.command_alias(), KeyId::Return);
+        assert_eq!(KeyId::NumpadDecimal.command_alias(), KeyId::Delete);
+        assert_eq!(KeyId::NumpadAdd.command_alias(), KeyId::NumpadAdd);
+        assert_eq!(KeyId::KeyM.command_alias(), KeyId::KeyM);
+    }
+
+    #[test]
+    fn numpad_tokens_compile_as_direct_hotkeys() {
+        let mut map = KeybindMap::default();
+        map.direct_deafen = chord(
+            &[KeybindModifier::Ctrl, KeybindModifier::Shift],
+            "Numpad5",
+        );
+        let keymap = Keymap::compile(HotkeyMode::Both, &map).unwrap();
+        assert_eq!(
+            keymap.resolve(KeyId::Numpad5, ctrl_shift()),
+            Some(&HotkeyIntent::Direct(CommandAction::Deafen))
+        );
+        // Main-row Digit5 is not aliased during chord resolution.
+        assert!(keymap.resolve(KeyId::Digit5, ctrl_shift()).is_none());
     }
 
     #[test]
@@ -716,6 +899,29 @@ mod tests {
     }
 
     #[test]
+    fn direct_send_and_unpin_chat_compile_in_direct_modes() {
+        let mut map = KeybindMap::default();
+        map.direct_send_chat = chord(&[KeybindModifier::Ctrl, KeybindModifier::Shift], "KeyT");
+        map.direct_unpin_chat = chord(&[KeybindModifier::Ctrl, KeybindModifier::Shift], "KeyU");
+
+        let direct = Keymap::compile(HotkeyMode::DirectOnly, &map).unwrap();
+        assert_eq!(
+            direct.resolve(KeyId::KeyT, ctrl_shift()),
+            Some(&HotkeyIntent::Direct(CommandAction::FocusMiniChatReply))
+        );
+        assert_eq!(
+            direct.resolve(KeyId::KeyU, ctrl_shift()),
+            Some(&HotkeyIntent::Direct(CommandAction::UnpinChat))
+        );
+
+        let both = Keymap::compile(HotkeyMode::Both, &map).unwrap();
+        assert_eq!(
+            both.resolve(KeyId::KeyT, ctrl_shift()),
+            Some(&HotkeyIntent::Direct(CommandAction::FocusMiniChatReply))
+        );
+    }
+
+    #[test]
     fn direct_channel_zero_maps_to_index_nine() {
         let mut map = KeybindMap::default();
         map.direct_channel0 = chord(&[KeybindModifier::Alt], "Digit0");
@@ -753,5 +959,70 @@ mod tests {
         map.direct_mute = chord(&[KeybindModifier::Ctrl], "Bogus");
         let error = Keymap::compile(HotkeyMode::Both, &map).unwrap_err();
         assert!(error.contains("unknown key token"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn page_up_down_tokens_round_trip() {
+        for token in ["PageUp", "PageDown"] {
+            let key = KeyId::from_token(token).unwrap();
+            assert_eq!(key.to_token(), Some(token));
+        }
+        assert_eq!(KeyId::from_token("PageUp"), Some(KeyId::PageUp));
+        assert_eq!(KeyId::from_token("PageDown"), Some(KeyId::PageDown));
+        assert_eq!(KeyId::from_token("Page"), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn from_vk_0x21_0x22_extended_vs_numpad() {
+        assert_eq!(KeyId::from_vk(0x21, true), KeyId::PageUp);
+        assert_eq!(KeyId::from_vk(0x21, false), KeyId::Numpad9);
+        assert_eq!(KeyId::from_vk(0x22, true), KeyId::PageDown);
+        assert_eq!(KeyId::from_vk(0x22, false), KeyId::Numpad3);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn rdev_page_up_down_mapping() {
+        assert_eq!(KeyId::from_rdev(rdev::Key::PageUp), KeyId::PageUp);
+        assert_eq!(KeyId::from_rdev(rdev::Key::PageDown), KeyId::PageDown);
+    }
+
+    #[test]
+    fn direct_chat_scroll_binds_compile_and_resolve() {
+        let mut map = KeybindMap::default();
+        map.direct_chat_scroll_up = chord(&[KeybindModifier::Ctrl, KeybindModifier::Shift], "PageUp");
+        map.direct_chat_scroll_down =
+            chord(&[KeybindModifier::Ctrl, KeybindModifier::Shift], "PageDown");
+
+        let both = Keymap::compile(HotkeyMode::Both, &map).unwrap();
+        assert_eq!(
+            both.resolve(KeyId::PageUp, ctrl_shift()),
+            Some(&HotkeyIntent::Direct(CommandAction::ScrollChatUp))
+        );
+        assert_eq!(
+            both.resolve(KeyId::PageDown, ctrl_shift()),
+            Some(&HotkeyIntent::Direct(CommandAction::ScrollChatDown))
+        );
+        // Modifier-less PageUp/PageDown is not bound by these chords.
+        assert!(both.resolve(KeyId::PageUp, ModifierMask::NONE).is_none());
+
+        let direct = Keymap::compile(HotkeyMode::DirectOnly, &map).unwrap();
+        assert_eq!(
+            direct.resolve(KeyId::PageUp, ctrl_shift()),
+            Some(&HotkeyIntent::Direct(CommandAction::ScrollChatUp))
+        );
+        let sheet = Keymap::compile(HotkeyMode::CommandSheet, &map).unwrap();
+        assert!(sheet.resolve(KeyId::PageUp, ctrl_shift()).is_none());
+    }
+
+    #[test]
+    fn keybind_all_count_is_22() {
+        assert_eq!(KeybindAction::ALL.len(), 22);
+        assert!(KeybindAction::ALL.contains(&KeybindAction::DirectChatScrollUp));
+        assert!(KeybindAction::ALL.contains(&KeybindAction::DirectChatScrollDown));
+        for action in KeybindAction::ALL {
+            assert!(!action.label().is_empty());
+        }
     }
 }

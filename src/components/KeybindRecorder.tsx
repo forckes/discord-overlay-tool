@@ -5,14 +5,7 @@ import type {
   KeybindModifier,
   KeyChord,
 } from "../lib/tauri-bridge";
-
-/** Normalized modifier order shared with `KeyChord` (Meta, Ctrl, Alt, Shift). */
-export const MODIFIER_ORDER: ReadonlyArray<KeybindModifier> = [
-  "Meta",
-  "Ctrl",
-  "Alt",
-  "Shift",
-];
+import { formatChord } from "../lib/keybind-format";
 
 const MODIFIER_CODES = new Set([
   "ControlLeft",
@@ -39,6 +32,8 @@ const NAMED_KEY_TOKENS = new Set([
   "Down",
   "Left",
   "Right",
+  "PageUp",
+  "PageDown",
 ]);
 
 const CODE_ALIASES: Record<string, string> = {
@@ -52,13 +47,25 @@ const CODE_ALIASES: Record<string, string> = {
 const KEY_TOKEN_PATTERN = /^(?:Key[A-Z]|Digit[0-9]|F(?:[1-9]|1[0-2]))$/;
 
 /**
+ * All 16 numpad tokens (Phase 5 A3). Numpad keys are recorded via
+ * `KeyboardEvent.code` only, so they record identically with NumLock on or off.
+ */
+const NUMPAD_TOKEN_PATTERN =
+  /^Numpad(?:[0-9]|Add|Subtract|Multiply|Divide|Decimal|Enter)$/;
+
+/**
  * Maps a DOM `KeyboardEvent.code` to the canonical `KeyId` token strings Rust
- * parses (`Space`, `KeyC`, `Comma`, `Digit1`, `F10`, `Return` …). Returns null
- * for keys the backend cannot represent, so the recorder keeps waiting.
+ * parses (`Space`, `KeyC`, `Comma`, `Digit1`, `Numpad5`, `F10`, `Return` …).
+ * Returns null for keys the backend cannot represent, so the recorder keeps
+ * waiting.
  */
 function tokenFromCode(code: string): string | null {
   const token = CODE_ALIASES[code] ?? code;
-  if (NAMED_KEY_TOKENS.has(token) || KEY_TOKEN_PATTERN.test(token)) {
+  if (
+    NAMED_KEY_TOKENS.has(token) ||
+    NUMPAD_TOKEN_PATTERN.test(token) ||
+    KEY_TOKEN_PATTERN.test(token)
+  ) {
     return token;
   }
   return null;
@@ -76,42 +83,6 @@ function modifiersFromEvent(event: {
   if (event.altKey) modifiers.push("Alt");
   if (event.shiftKey) modifiers.push("Shift");
   return modifiers;
-}
-
-/** Human-readable label for a canonical token (display only). */
-export function formatKeyToken(token: string): string {
-  switch (token) {
-    case "Return":
-      return "Enter";
-    case "NumpadEnter":
-      return "Num Enter";
-    case "Up":
-      return "↑";
-    case "Down":
-      return "↓";
-    case "Left":
-      return "←";
-    case "Right":
-      return "→";
-    case "Comma":
-      return ",";
-    case "Space":
-      return "Space";
-    case "Backspace":
-      return "Bksp";
-    case "Delete":
-      return "Del";
-    default:
-      if (token.startsWith("Key") && token.length === 4) return token.slice(3);
-      if (token.startsWith("Digit") && token.length === 6) return token.slice(5);
-      return token;
-  }
-}
-
-export function formatChord(chord: KeyChord | null): string {
-  if (!chord) return "Unbound";
-  const modifiers = MODIFIER_ORDER.filter((m) => chord.modifiers.includes(m));
-  return [...modifiers, formatKeyToken(chord.key)].join("+");
 }
 
 export interface KeybindRecorderProps {
@@ -207,11 +178,12 @@ export function KeybindRecorder({
     if (disabled && capturing) stopCapture();
   }, [disabled, capturing]);
 
+  const chordLabel = chord !== null ? formatChord(chord) : "Unbound";
   const label = capturing
     ? pendingModifiers.length > 0
       ? `${pendingModifiers.join("+")}+…`
       : "Press keys…"
-    : formatChord(chord);
+    : chordLabel;
 
   const bound = chord !== null;
 
@@ -231,7 +203,7 @@ export function KeybindRecorder({
       onBlur={() => {
         if (capturing) stopCapture();
       }}
-      aria-label={`${action} binding: ${capturing ? "Press keys" : formatChord(chord)}`}
+      aria-label={`${action} binding: ${capturing ? "Press keys" : chordLabel}`}
       title={
         optional
           ? "Click, then press keys · Esc cancels · Backspace clears"

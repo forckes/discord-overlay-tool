@@ -66,6 +66,16 @@ body {
   cursor: default;
 }
 
+/* Hidden scrollbar for the HUD pinned-chat feed (scrolls via keys/hotkeys). */
+.hud-scroll {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.hud-scroll::-webkit-scrollbar {
+  display: none;
+}
+
 /* Slim dark scrollbar for the interactive Settings window content. */
 .settings-scroll {
   scrollbar-width: thin;

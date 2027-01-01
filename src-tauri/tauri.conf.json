@@ -50,7 +50,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self' data: blob:; img-src 'self' data: blob: https://cdn.discordapp.com https://media.discordapp.net https://*.tenor.com https://*.giphy.com; media-src 'self' data: blob: https://cdn.discordapp.com https://media.discordapp.net https://*.tenor.com https://*.giphy.com; connect-src 'self' ipc: http://ipc.localhost"
     }
   },
   "bundle": {

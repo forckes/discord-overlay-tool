@@ -36,6 +36,8 @@ fn controller_loop(state: Arc<AppState>, rx: Receiver<HookSignal>) {
             state.exit_command_mode(CommandModeExitReason::Timeout);
         }
 
+        state.tick_timers();
+
         if last_accessibility_check.elapsed() >= ACCESSIBILITY_RECHECK_INTERVAL {
             last_accessibility_check = Instant::now();
             let needs_retry = {
@@ -57,7 +59,6 @@ fn controller_loop(state: Arc<AppState>, rx: Receiver<HookSignal>) {
 pub trait HighlightSink {
     fn publish_action(&self, action: CommandAction);
     fn join_channel(&self, channel_id: String);
-    fn exit_join(&self);
 }
 
 impl HighlightSink for AppState {
@@ -68,9 +69,15 @@ impl HighlightSink for AppState {
     fn join_channel(&self, channel_id: String) {
         self.discord.join_channel(channel_id);
     }
+}
 
-    fn exit_join(&self) {
-        self.exit_command_mode(CommandModeExitReason::Join);
+fn finish_action(state: &Arc<AppState>, reason: CommandModeExitReason) {
+    if state.close_sheet_on_action() {
+        if state.runtime.is_active() {
+            state.exit_command_mode(reason);
+        }
+    } else {
+        state.touch_command_mode_activity();
     }
 }
 
@@ -86,7 +93,6 @@ pub fn commit_highlighted_channel<S: HighlightSink + ?Sized>(
     if let Some((channel_id, _, _)) = target {
         sink.join_channel(channel_id);
     }
-    sink.exit_join();
 }
 
 fn handle_action(state: &Arc<AppState>, action: CommandAction) {
@@ -94,18 +100,22 @@ fn handle_action(state: &Arc<AppState>, action: CommandAction) {
         CommandAction::Mute => {
             state.publish_action(CommandAction::Mute);
             state.discord.toggle_mute();
+            finish_action(state, CommandModeExitReason::Action);
         }
         CommandAction::Deafen => {
             state.publish_action(CommandAction::Deafen);
             state.discord.toggle_deafen();
+            finish_action(state, CommandModeExitReason::Action);
         }
         CommandAction::ToggleScreenShare => {
             state.publish_action(CommandAction::ToggleScreenShare);
             super::trigger_screen_share(state.hook_shared.clone());
+            finish_action(state, CommandModeExitReason::Action);
         }
         CommandAction::LeaveChannel => {
             state.publish_action(CommandAction::LeaveChannel);
             state.discord.leave_voice_channel();
+            finish_action(state, CommandModeExitReason::Action);
         }
         CommandAction::ToggleChannelsExpanded => {
             state.publish_action(CommandAction::ToggleChannelsExpanded);
@@ -119,9 +129,7 @@ fn handle_action(state: &Arc<AppState>, action: CommandAction) {
             } else {
                 eprintln!("[command-mode] channel slot {index} is empty");
             }
-            if state.runtime.is_active() {
-                state.exit_command_mode(CommandModeExitReason::Join);
-            }
+            finish_action(state, CommandModeExitReason::Join);
         }
         CommandAction::SelectHighlightedChannel { .. } => {
             // Enter inside the hidden sub-view restores the highlighted hidden
@@ -141,6 +149,13 @@ fn handle_action(state: &Arc<AppState>, action: CommandAction) {
             }
             let target = state.highlighted_channel();
             commit_highlighted_channel(state.as_ref(), target);
+            if state.close_sheet_on_action() {
+                if state.runtime.is_active() {
+                    state.exit_command_mode(CommandModeExitReason::Join);
+                }
+            } else {
+                state.touch_command_mode_activity();
+            }
         }
         CommandAction::MoveChannelSelection { delta } => {
             state.publish_action(CommandAction::MoveChannelSelection { delta });
@@ -199,6 +214,50 @@ fn handle_action(state: &Arc<AppState>, action: CommandAction) {
             if let Err(error) = state.move_overlay(dx, dy) {
                 eprintln!("[command-mode] failed to move overlay: {error}");
             }
+        }
+        CommandAction::ExpandToast { .. } => {
+            state.publish_action(action);
+            state.expand_toast_for_reply();
+        }
+        CommandAction::DismissToast { message_id } => {
+            state.publish_action(CommandAction::DismissToast { message_id: message_id.clone() });
+            state.dismiss_toast(message_id);
+        }
+        CommandAction::FocusMiniChatReply => {
+            state.publish_action(CommandAction::FocusMiniChatReply);
+            if let Some(channel_id) = state.pinned_chat_channel_id() {
+                state.begin_text_input(crate::contract::TextInputMode::MiniChatReply { channel_id });
+            }
+        }
+        CommandAction::UnpinChat => {
+            state.publish_action(CommandAction::UnpinChat);
+            if let Err(error) = state.set_pinned_chat_channel(None) {
+                eprintln!("[command-mode] failed to unpin chat: {error}");
+            }
+        }
+        CommandAction::TogglePinChannel { channel_id } => {
+            let target = channel_id.or_else(|| {
+                state.highlighted_channel().map(|(channel_id, _, _)| channel_id)
+            });
+            state.publish_action(CommandAction::TogglePinChannel {
+                channel_id: target.clone(),
+            });
+            if let Some(channel_id) = target {
+                let next = if state.pinned_chat_channel_id().as_deref() == Some(channel_id.as_str()) {
+                    None
+                } else {
+                    Some(channel_id)
+                };
+                if let Err(error) = state.set_pinned_chat_channel(next) {
+                    eprintln!("[command-mode] failed to update pinned chat channel: {error}");
+                }
+            }
+        }
+        // Chat scrolling never exits Command Mode, regardless of
+        // `closeSheetOnAction`; it only refreshes the inactivity deadline.
+        CommandAction::ScrollChatUp | CommandAction::ScrollChatDown => {
+            state.publish_action(action);
+            state.touch_command_mode_activity();
         }
     }
 }
@@ -273,7 +332,6 @@ mod tests {
     struct FakeSink {
         actions: RefCell<Vec<CommandAction>>,
         joined: RefCell<Vec<String>>,
-        exits: RefCell<Vec<CommandModeExitReason>>,
     }
 
     impl FakeSink {
@@ -281,7 +339,6 @@ mod tests {
             Self {
                 actions: RefCell::new(Vec::new()),
                 joined: RefCell::new(Vec::new()),
-                exits: RefCell::new(Vec::new()),
             }
         }
     }
@@ -295,9 +352,6 @@ mod tests {
             self.joined.borrow_mut().push(channel_id);
         }
 
-        fn exit_join(&self) {
-            self.exits.borrow_mut().push(CommandModeExitReason::Join);
-        }
     }
 
     #[test]
@@ -319,10 +373,6 @@ mod tests {
             }]
         );
         assert_eq!(sink.joined.borrow().as_slice(), &["222".to_string()]);
-        assert_eq!(
-            sink.exits.borrow().as_slice(),
-            &[CommandModeExitReason::Join]
-        );
     }
 
     #[test]
@@ -335,9 +385,66 @@ mod tests {
             &[CommandAction::SelectHighlightedChannel { channel_id: None }]
         );
         assert!(sink.joined.borrow().is_empty());
+    }
+
+    fn active_state(close_sheet_on_action: bool) -> Arc<AppState> {
+        let mut config = crate::config::AppConfig::default();
+        config.close_sheet_on_action = close_sheet_on_action;
+        let state = crate::state::test_app_state(config);
+        let expires_at_ms = state.runtime.try_enter().expect("runtime enters");
+        state.enter_command_mode(false, expires_at_ms);
+        assert!(state.runtime.is_active());
+        let _ = state.take_recorded_events();
+        state
+    }
+
+    #[test]
+    fn scroll_actions_publish_and_touch_activity() {
+        let state = active_state(false);
+        handle_action(&state, CommandAction::ScrollChatUp);
+        handle_action(&state, CommandAction::ScrollChatDown);
+        let events = state.take_recorded_events();
+        let actions: Vec<serde_json::Value> = events
+            .iter()
+            .filter(|(name, _)| name == crate::contract::EVENT_COMMAND_ACTION)
+            .map(|(_, payload)| payload["action"]["type"].clone())
+            .collect();
         assert_eq!(
-            sink.exits.borrow().as_slice(),
-            &[CommandModeExitReason::Join]
+            actions,
+            vec![
+                serde_json::json!("scrollChatUp"),
+                serde_json::json!("scrollChatDown")
+            ]
         );
+        let activity_count = events
+            .iter()
+            .filter(|(name, _)| name == crate::contract::EVENT_COMMAND_MODE_ACTIVITY)
+            .count();
+        assert_eq!(activity_count, 2);
+        assert!(state.runtime.is_active());
+        assert!(events
+            .iter()
+            .all(|(name, _)| name != crate::contract::EVENT_COMMAND_MODE_CHANGED));
+    }
+
+    #[test]
+    fn scroll_never_exits_even_with_close_sheet_on_action() {
+        for close_sheet in [true, false] {
+            let state = active_state(close_sheet);
+            handle_action(&state, CommandAction::ScrollChatUp);
+            handle_action(&state, CommandAction::ScrollChatDown);
+            let events = state.take_recorded_events();
+            assert!(events
+                .iter()
+                .all(|(name, _)| name != crate::contract::EVENT_COMMAND_MODE_CHANGED));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|(name, _)| name == crate::contract::EVENT_COMMAND_MODE_ACTIVITY)
+                    .count(),
+                2
+            );
+            assert!(state.runtime.is_active());
+        }
     }
 }

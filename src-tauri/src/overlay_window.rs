@@ -1,13 +1,153 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use tauri::{AppHandle, LogicalSize, Manager, Monitor, PhysicalPosition};
 
 use crate::config::OverlayPosition;
+use crate::contract::PinnedChatHeightPreset;
 
-pub const HUD_WIDTH_PX: f64 = 248.0;
+pub const HUD_WIDTH_PX: f64 = 240.0;
 pub const HUD_COMPACT_HEIGHT_PX: f64 = 196.0;
-pub const HUD_EXPANDED_HEIGHT_PX: f64 = 420.0;
 pub const MOVE_STEP_PX: i32 = 32;
 pub const OVERLAY_MARGIN_PX: f64 = 16.0;
 pub const EDGE_MARGIN_PX: f64 = 8.0;
+
+pub const OVERLAY_WIDTH_LOGICAL: f64 = 240.0;
+pub const OVERLAY_BASE_H: f64 = 196.0;
+pub const OVERLAY_BASE_EXPANDED_H: f64 = 420.0;
+pub const VOICE_PARTICIPANTS_H: f64 = 28.0;
+pub const TOAST_COLLAPSED_H: f64 = 44.0;
+pub const TOAST_EXPANDED_H: f64 = 208.0;
+
+static INTERACTIVE_INPUT: AtomicBool = AtomicBool::new(false);
+
+/// height = base + toast? + mini_chat? + voice_strip?, clamped to the monitor
+/// work area by `set_overlay_height`. The mini-chat contribution is chosen by
+/// `preset` (`compact` 112 px, `standard` 168 px, `tall` 216 px).
+pub fn desired_overlay_height(
+    base_expanded: bool,
+    toast: Option<bool>,
+    mini_chat: bool,
+    voice_strip: bool,
+    preset: PinnedChatHeightPreset,
+) -> f64 {
+    let base = if base_expanded {
+        OVERLAY_BASE_EXPANDED_H
+    } else {
+        OVERLAY_BASE_H
+    };
+    let toast_height = match toast {
+        Some(true) => TOAST_EXPANDED_H,
+        Some(false) => TOAST_COLLAPSED_H,
+        None => 0.0,
+    };
+    let mini_chat_height = if mini_chat {
+        preset.height_px()
+    } else {
+        0.0
+    };
+    let voice_strip_height = if voice_strip { VOICE_PARTICIPANTS_H } else { 0.0 };
+    base + toast_height + mini_chat_height + voice_strip_height
+}
+
+fn apply_click_through(window: &tauri::WebviewWindow) {
+    if !INTERACTIVE_INPUT.load(Ordering::SeqCst) {
+        let _ = window.set_ignore_cursor_events(true);
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_focus {
+    use std::ptr;
+    use std::sync::Mutex;
+
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_NOACTIVATE: isize = 0x0800_0000;
+
+    static PREVIOUS_FOREGROUND: Mutex<isize> = Mutex::new(0);
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn GetWindowLongPtrW(hwnd: isize, n_index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, n_index: i32, value: isize) -> isize;
+        fn IsWindow(hwnd: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, process_id: *mut u32) -> u32;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    pub fn clear_noactivate(hwnd: isize) {
+        let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !WS_EX_NOACTIVATE);
+        }
+    }
+
+    pub fn restore_noactivate(hwnd: isize) {
+        let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
+        }
+    }
+
+    pub fn capture_foreground() -> isize {
+        let current = unsafe { GetForegroundWindow() };
+        if let Ok(mut slot) = PREVIOUS_FOREGROUND.lock() {
+            *slot = current;
+        }
+        current
+    }
+
+    pub fn restore_foreground(hwnd: isize) -> bool {
+        let previous = PREVIOUS_FOREGROUND
+            .lock()
+            .map(|slot| *slot)
+            .unwrap_or(0);
+        if previous == 0 || previous == hwnd {
+            return false;
+        }
+        let valid = unsafe { IsWindow(previous) } != 0;
+        if valid {
+            unsafe {
+                SetForegroundWindow(previous);
+            }
+        }
+        valid
+    }
+
+    pub fn try_activate(hwnd: isize) -> bool {
+        let mut ok = unsafe { SetForegroundWindow(hwnd) };
+        if ok == 0 {
+            let foreground = unsafe { GetForegroundWindow() };
+            if foreground != 0 {
+                let current_thread = unsafe { GetCurrentThreadId() };
+                let foreground_thread =
+                    unsafe { GetWindowThreadProcessId(foreground, ptr::null_mut()) };
+                if foreground_thread != 0 && foreground_thread != current_thread {
+                    unsafe {
+                        AttachThreadInput(current_thread, foreground_thread, 1);
+                        ok = SetForegroundWindow(hwnd);
+                        AttachThreadInput(current_thread, foreground_thread, 0);
+                    }
+                }
+            }
+        }
+        if ok == 0 {
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+        }
+        unsafe { GetForegroundWindow() == hwnd }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn hwnd_isize(window: &tauri::WebviewWindow) -> tauri::Result<isize> {
+    Ok(window.hwnd()?.0 as isize)
+}
 
 fn clamp_to_monitor(
     x: i32,
@@ -58,7 +198,10 @@ pub fn configure_overlay_window(app: &AppHandle) -> tauri::Result<()> {
 
     window.set_ignore_cursor_events(true)?;
     window.set_always_on_top(true)?;
-    window.set_size(LogicalSize::new(HUD_WIDTH_PX, HUD_COMPACT_HEIGHT_PX))?;
+    window.set_size(LogicalSize::new(
+        OVERLAY_WIDTH_LOGICAL,
+        OVERLAY_BASE_H,
+    ))?;
 
     let scale = window.scale_factor()?;
     let window_width = (HUD_WIDTH_PX * scale).round() as i32;
@@ -100,14 +243,11 @@ pub fn configure_overlay_window(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Resizes the overlay between the compact and expanded drawer heights.
-///
-/// `anchor` is the persisted physical top-left compact anchor. Expanding clamps
-/// the anchor inside the expanded box without persisting it; collapsing clamps
-/// the persisted anchor inside the compact box. Never calls `set_focus`.
-pub fn set_overlay_expanded(
+/// Applies a logical height to the overlay, clamped to the current monitor and
+/// anchored at the persisted top-left position. Never calls `set_focus`.
+pub fn set_overlay_height(
     app: &AppHandle,
-    expanded: bool,
+    height_logical: f64,
     anchor: Option<OverlayPosition>,
 ) -> tauri::Result<()> {
     let window = app
@@ -115,13 +255,7 @@ pub fn set_overlay_expanded(
         .ok_or(tauri::Error::WindowNotFound)?;
 
     let scale = window.scale_factor()?;
-    let width_px = (HUD_WIDTH_PX * scale).round() as i32;
-    let height_logical = if expanded {
-        HUD_EXPANDED_HEIGHT_PX
-    } else {
-        HUD_COMPACT_HEIGHT_PX
-    };
-    let height_px = (height_logical * scale).round() as i32;
+    let width_px = (OVERLAY_WIDTH_LOGICAL * scale).round() as i32;
     let anchor_position = match anchor {
         Some(position) => PhysicalPosition::new(position.x, position.y),
         None => window.outer_position()?,
@@ -131,6 +265,15 @@ pub fn set_overlay_expanded(
     let monitor = monitor_containing_point(&monitors, anchor_position.x, anchor_position.y)
         .or(window.current_monitor()?)
         .or(window.primary_monitor()?);
+
+    let mut clamped_height = height_logical;
+    if let Some(monitor) = &monitor {
+        let monitor_height_logical = monitor.size().height as f64 / scale;
+        let max_height = (monitor_height_logical - EDGE_MARGIN_PX * 2.0).max(100.0);
+        clamped_height = clamped_height.min(max_height);
+    }
+    let height_px = (clamped_height * scale).round() as i32;
+
     let target = match monitor {
         Some(monitor) => {
             let (x, y) = clamp_to_monitor(
@@ -146,12 +289,62 @@ pub fn set_overlay_expanded(
         None => anchor_position,
     };
 
-    window.set_size(LogicalSize::new(HUD_WIDTH_PX, height_logical))?;
+    window.set_size(LogicalSize::new(OVERLAY_WIDTH_LOGICAL, clamped_height))?;
     window.set_position(target)?;
     window.set_always_on_top(true)?;
-    window.set_ignore_cursor_events(true)?;
+    apply_click_through(&window);
 
     Ok(())
+}
+
+/// Resizes the overlay between the compact and expanded drawer heights.
+/// Temporarily makes the overlay interactive for Text Input Mode.
+///
+/// `true`: disables click-through, clears `WS_EX_NOACTIVATE` (Windows), makes
+/// the window focusable, and attempts to grant OS focus. Returns whether the
+/// overlay actually holds the foreground focus.
+/// `false`: restores click-through, `focusable(false)`, `WS_EX_NOACTIVATE`, and
+/// best-effort returns foreground focus to the previously focused window.
+pub fn set_overlay_interactive_input(app: &AppHandle, interactive: bool) -> tauri::Result<bool> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or(tauri::Error::WindowNotFound)?;
+
+    if interactive {
+        INTERACTIVE_INPUT.store(true, Ordering::SeqCst);
+        window.set_ignore_cursor_events(false)?;
+        window.set_focusable(true)?;
+
+        #[cfg(target_os = "windows")]
+        {
+            let hwnd = hwnd_isize(&window)?;
+            let _ = win_focus::capture_foreground();
+            win_focus::clear_noactivate(hwnd);
+            let focused = win_focus::try_activate(hwnd);
+            let _ = window.set_focus();
+            Ok(focused)
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            window.set_focus()?;
+            Ok(true)
+        }
+    } else {
+        INTERACTIVE_INPUT.store(false, Ordering::SeqCst);
+        window.set_ignore_cursor_events(true)?;
+        window.set_focusable(false)?;
+
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(hwnd) = hwnd_isize(&window) {
+                win_focus::restore_noactivate(hwnd);
+                let _ = win_focus::restore_foreground(hwnd);
+            }
+        }
+
+        Ok(false)
+    }
 }
 
 pub fn set_overlay_visible(app: &AppHandle, visible: bool) -> tauri::Result<()> {
@@ -161,7 +354,7 @@ pub fn set_overlay_visible(app: &AppHandle, visible: bool) -> tauri::Result<()> 
 
     if visible {
         window.set_always_on_top(true)?;
-        window.set_ignore_cursor_events(true)?;
+        apply_click_through(&window);
         window.show()?;
     } else {
         window.hide()?;
@@ -210,10 +403,72 @@ pub fn move_overlay(
 
     window.set_position(PhysicalPosition::new(target_x, target_y))?;
     window.set_always_on_top(true)?;
-    window.set_ignore_cursor_events(true)?;
+    apply_click_through(&window);
 
     Ok(OverlayPosition {
         x: target_x,
         y: target_y,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{
+        MINI_CHAT_COMPACT_H, MINI_CHAT_STANDARD_H, MINI_CHAT_TALL_H, VOICE_AVATAR_VISIBLE_SLOTS,
+    };
+
+    #[test]
+    fn desired_overlay_height_sums_voice_strip_toast_mini_chat() {
+        let standard = PinnedChatHeightPreset::Standard;
+        assert_eq!(
+            desired_overlay_height(false, None, false, false, standard),
+            OVERLAY_BASE_H
+        );
+        assert_eq!(
+            desired_overlay_height(false, None, false, true, standard),
+            OVERLAY_BASE_H + VOICE_PARTICIPANTS_H
+        );
+        assert_eq!(
+            desired_overlay_height(false, Some(false), false, true, standard),
+            OVERLAY_BASE_H + TOAST_COLLAPSED_H + VOICE_PARTICIPANTS_H
+        );
+        assert_eq!(
+            desired_overlay_height(true, Some(true), true, true, standard),
+            OVERLAY_BASE_EXPANDED_H
+                + TOAST_EXPANDED_H
+                + MINI_CHAT_STANDARD_H
+                + VOICE_PARTICIPANTS_H
+        );
+        assert_eq!(HUD_WIDTH_PX, 240.0);
+        assert_eq!(OVERLAY_WIDTH_LOGICAL, 240.0);
+        assert_eq!(VOICE_AVATAR_VISIBLE_SLOTS, 6);
+    }
+
+    #[test]
+    fn desired_overlay_height_uses_three_pinned_chat_presets() {
+        // Default `standard` is 1.5x the old 112 px budget.
+        assert_eq!(MINI_CHAT_STANDARD_H, 168.0);
+        assert_eq!(PinnedChatHeightPreset::default(), PinnedChatHeightPreset::Standard);
+        assert_eq!(
+            PinnedChatHeightPreset::default().height_px(),
+            MINI_CHAT_STANDARD_H
+        );
+        assert_eq!(
+            desired_overlay_height(false, None, true, false, PinnedChatHeightPreset::Standard),
+            OVERLAY_BASE_H + 168.0
+        );
+        assert_eq!(
+            desired_overlay_height(false, None, true, false, PinnedChatHeightPreset::Compact),
+            OVERLAY_BASE_H + MINI_CHAT_COMPACT_H
+        );
+        assert_eq!(MINI_CHAT_COMPACT_H, 112.0);
+        assert_eq!(
+            desired_overlay_height(false, None, true, false, PinnedChatHeightPreset::Tall),
+            OVERLAY_BASE_H + MINI_CHAT_TALL_H
+        );
+        assert_eq!(MINI_CHAT_TALL_H, 216.0);
+        // Tall is the documented cap: 216 px, never larger.
+        assert!(PinnedChatHeightPreset::Tall.height_px() <= 216.0);
+    }
 }

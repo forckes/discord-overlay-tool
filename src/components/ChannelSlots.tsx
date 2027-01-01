@@ -222,6 +222,12 @@ export function ChannelSlots({ channels, activeChannelId }: ChannelSlotsProps) {
                   <Users size={10} className="shrink-0" aria-hidden="true" />
                   <span>{memberCount ?? "–"}</span>
                 </span>
+
+                {selected && (
+                  <span className="shrink-0 text-[8px] uppercase leading-none tracking-wider text-zinc-700">
+                    join
+                  </span>
+                )}
               </li>
             );
           })}
